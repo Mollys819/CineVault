@@ -1,0 +1,369 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const {
+  app, BrowserWindow, ipcMain, dialog, protocol, shell, Menu, net,
+} = require('electron');
+const { LibraryService } = require('../src/core/library-service');
+const { findFfmpeg } = require('../src/core/media');
+
+const isMac = process.platform === 'darwin';
+const REPO_ROOT = path.join(__dirname, '..');
+const MIME_BY_EXT = {
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo', '.wmv': 'video/x-ms-wmv', '.flv': 'video/x-flv',
+  '.ts': 'video/mp2t', '.m2ts': 'video/mp2t', '.rmvb': 'application/vnd.rn-realmedia-vbr',
+};
+
+function resolveDataDir() {
+  const override = process.env.CINEVAULT_DATA_DIR;
+  if (override && override.trim()) return path.resolve(override.trim());
+  if (process.env.PORTABLE_EXECUTABLE_DIR) return path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'CineVaultData');
+  return path.join(app.getPath('userData'), 'data');
+}
+
+const DATA_DIR = resolveDataDir();
+if (process.env.CINEVAULT_DATA_DIR || process.env.PORTABLE_EXECUTABLE_DIR) {
+  // Keep Chromium profile/single-instance lock next to the isolated data dir (smoke tests, portable usage).
+  try { app.setPath('userData', path.join(DATA_DIR, 'electron-profile')); } catch (_) { /* ignore */ }
+}
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'cinevault', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
+]);
+
+let mainWindow = null;
+let service = null;
+let ffmpegPath = null;
+
+function emitEvent(type, payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try { mainWindow.webContents.send('cv:event', { type, payload }); } catch (_) { /* window is going away */ }
+}
+
+function ok(data) { return { ok: true, data }; }
+function fail(err) { return { ok: false, error: err && err.message ? err.message : String(err) }; }
+
+function handle(channel, fn) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    try {
+      if (event.senderFrame && event.senderFrame.url && !event.senderFrame.url.startsWith('file://')) {
+        // Only our own renderer may call privileged IPC.
+        const u = new URL(event.senderFrame.url);
+        if (u.protocol !== 'file:') throw new Error('拒绝来自未知页面的调用');
+      }
+      return ok(await fn(...args));
+    } catch (err) {
+      return fail(err);
+    }
+  });
+}
+
+function safeCoverFile(name) {
+  if (typeof name !== 'string') return null;
+  const base = path.basename(decodeURIComponent(name));
+  if (!/^[a-f0-9]{6,64}\.jpg$/i.test(base)) return null;
+  return path.join(DATA_DIR, 'covers', base);
+}
+
+async function handleCineVaultRequest(request) {
+  try {
+    const url = new URL(request.url);
+    if (url.host !== 'asset') return new Response('Not found', { status: 404 });
+    const parts = url.pathname.split('/').filter(Boolean).map((p) => decodeURIComponent(p));
+    if (parts[0] === 'cover' && parts.length === 2) {
+      const file = safeCoverFile(parts[1]);
+      if (!file) return new Response('Not found', { status: 404 });
+      let buf;
+      try { buf = await fs.promises.readFile(file); } catch (_) { return new Response('Not found', { status: 404 }); }
+      return new Response(buf, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/jpeg',
+          'Content-Length': String(buf.length),
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    if (parts[0] === 'video' && parts.length === 2) {
+      let movie;
+      try { movie = service.getMovie(parts[1]); } catch (_) { return new Response('Movie not found', { status: 404 }); }
+      const filePath = movie.path;
+      let stat;
+      try { stat = await fs.promises.stat(filePath); } catch (_) { return new Response('File not found', { status: 404 }); }
+      if (!stat.isFile()) return new Response('File not found', { status: 404 });
+      const total = stat.size;
+      const ext = path.extname(filePath).toLowerCase();
+      const type = MIME_BY_EXT[ext] || 'application/octet-stream';
+      const baseHeaders = {
+        'Content-Type': type,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      const range = request.headers.get('range');
+      const method = (request.method || 'GET').toUpperCase();
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+        if (!m || (m[1] === '' && m[2] === '')) {
+          return new Response(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` } });
+        }
+        let start;
+        let end;
+        if (m[1] === '') {
+          const suffix = Number(m[2]);
+          if (!Number.isFinite(suffix) || suffix <= 0) return new Response(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` } });
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = Number(m[1]);
+          end = m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+          return new Response(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` } });
+        }
+        const headers = {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': String(end - start + 1),
+        };
+        if (method === 'HEAD') return new Response(null, { status: 206, headers });
+        const stream = Readable.toWeb(fs.createReadStream(filePath, { start, end }));
+        return new Response(stream, { status: 206, headers });
+      }
+      const headers = { ...baseHeaders, 'Content-Length': String(total) };
+      if (method === 'HEAD') return new Response(null, { status: 200, headers });
+      const stream = Readable.toWeb(fs.createReadStream(filePath));
+      return new Response(stream, { status: 200, headers });
+    }
+    return new Response('Not found', { status: 404 });
+  } catch (err) {
+    return new Response(`Asset error: ${err.message}`, { status: 500 });
+  }
+}
+
+function registerIpc() {
+  handle('config:get', () => service.getConfig());
+  handle('config:update', (payload) => service.updateSettings(payload || {}));
+  handle('folder:add', (dirPath, opts) => service.addFolder(dirPath, opts || {}));
+  handle('folder:remove', (folderId) => service.removeFolder(folderId));
+  handle('folder:setScanMode', (folderId, scanMode) => service.setFolderScanMode(folderId, scanMode));
+  handle('dialog:pickFolder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择影片所在文件夹或外接硬盘', buttonLabel: '添加此文件夹', properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return res.filePaths[0];
+  });
+  handle('library:list', () => service.listMovies());
+  handle('library:get', (id) => service.getMovie(id));
+  handle('library:clear', (opts) => service.clearLibrary(opts || {}));
+  handle('scan:start', (opts) => service.scanStart(opts || {}));
+  handle('scan:pause', () => service.scanPause());
+  handle('scan:resume', () => service.scanResume());
+  handle('scan:status', () => service.getJobsStatus().scan);
+  handle('scrape:start', (opts) => service.scrapeStart(opts || {}));
+  handle('scrape:pause', () => service.scrapePause());
+  handle('scrape:resume', () => service.scrapeResume());
+  handle('rematch:search', (movieId, query) => service.rematchSearch(movieId, query));
+  handle('rematch:apply', (movieId, candidate) => service.rematchApply(movieId, candidate));
+  handle('subtitle:search', (movieId) => service.searchSubtitles(movieId));
+  handle('subtitle:apply', (movieId, candidateKey, opts) => service.subtitleApply(movieId, candidateKey, opts || {}));
+  handle('subtitle:align', (movieId) => service.alignMovie(movieId));
+  handle('subtitle:searchAndApplyTop', (movieId) => service.subtitleSearchAndApplyTop(movieId));
+  handle('subtitle:manualShift', (movieId, deltaSec) => service.subtitleManualShift(movieId, deltaSec));
+  handle('subtitle:restore', (movieId) => service.subtitleRestore(movieId));
+  handle('subtitle:vtt', (movieId) => service.getVtt(movieId));
+  handle('align:startAll', (opts) => service.alignAllStart(opts || {}));
+  handle('align:pauseAll', () => service.alignAllPause());
+  handle('align:resumeAll', () => service.alignAllResume());
+  handle('pipeline:start', (opts) => service.pipelineStart(opts || {}));
+  handle('pipeline:pause', () => service.pipelinePause());
+  handle('pipeline:resume', () => service.pipelineResume());
+  handle('pipeline:status', () => service.getJobsStatus().pipeline);
+  // ---- AI assistant (dual mode: local llama-server / Ollama, cloud OpenAI-compatible) ----
+  handle('ai:getState', (opts) => service.ai.getState(opts || {}));
+  handle('ai:detectHardware', () => service.ai.detectHardwareAndRecommend());
+  handle('ai:setEnabled', (enabled) => service.ai.setEnabled(enabled));
+  handle('ai:setMode', (mode) => service.ai.setMode(mode));
+  handle('ai:setTier', (tier) => service.ai.setTier(tier));
+  handle('ai:updateLocal', (patch) => service.ai.updateLocal(patch || {}));
+  handle('ai:updateCloud', (patch) => service.ai.updateCloud(patch || {}));
+  handle('ai:modelDownloadStart', (presetId) => service.ai.startModelDownload(presetId));
+  handle('ai:modelDownloadPause', () => service.ai.pauseModelDownload());
+  handle('ai:modelDownloadCancel', () => service.ai.cancelModelDownload());
+  handle('ai:installRuntime', (opts) => service.ai.installRuntime(opts || {}));
+  handle('ai:useOllama', (opts) => service.ai.useOllama(opts || {}));
+  handle('ai:pullOllama', (opts) => service.ai.pullOllama(opts || {}));
+  handle('ai:testConnection', () => service.ai.testConnection());
+  handle('ai:semanticSearch', (query) => service.aiSemanticSearch(query));
+  handle('ai:translateMovie', (movieId) => service.aiTranslateMovie(movieId));
+  handle('ai:guessMovie', (movieId) => service.aiGuessMovie(movieId));
+  handle('ai:subtitleCheck', (movieId) => service.aiSubtitleCheck(movieId));
+  handle('play:external', (movieId) => service.launchExternalPlayer(movieId));
+  handle('jobs:getStatus', () => service.getJobsStatus());
+  handle('shell:openExternal', async (url) => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('仅支持打开 http/https 链接');
+    await shell.openExternal(url);
+    return true;
+  });
+  handle('shell:showItemInFolder', (movieId) => {
+    const movie = service.getMovie(movieId);
+    shell.showItemInFolder(movie.path);
+    return true;
+  });
+  handle('data:openFolder', async () => {
+    const err = await shell.openPath(DATA_DIR);
+    if (err) throw new Error(`无法打开数据目录：${err}`);
+    return true;
+  });
+  handle('app:info', () => ({
+    name: '影库管家 CineVault', version: app.getVersion(), platform: process.platform,
+    arch: process.arch, packaged: app.isPackaged, dataDir: DATA_DIR, ffmpegPath,
+    electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node,
+  }));
+}
+
+function buildMenu() {
+  const template = [
+    ...(isMac ? [{
+      label: app.name,
+      submenu: [
+        { role: 'about', label: `关于 ${app.name}` }, { type: 'separator' },
+        { role: 'hide', label: '隐藏' }, { role: 'hideOthers', label: '隐藏其他' }, { role: 'unhide', label: '全部显示' },
+        { type: 'separator' }, { role: 'quit', label: '退出影库管家' },
+      ],
+    }] : []),
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' },
+        { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '视图',
+      submenu: [
+        ...(app.isPackaged ? [] : [{ role: 'reload', label: '重新加载' }, { role: 'toggleDevTools', label: '开发者工具' }, { type: 'separator' }]),
+        { role: 'togglefullscreen', label: '切换全屏' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' }, { role: 'zoom', label: '缩放' }, { role: 'close', label: '关闭窗口' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1460, height: 920, minWidth: 1120, minHeight: 700,
+    backgroundColor: '#0a0c11',
+    title: '影库管家 CineVault',
+    show: false,
+    titleBarStyle: isMac ? 'hiddenInset' : 'default',
+    trafficLightPosition: isMac ? { x: 18, y: 20 } : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      webSecurity: true,
+    },
+  });
+  mainWindow.once('ready-to-show', () => { try { mainWindow.show(); } catch (_) { /* ignore */ } });
+  mainWindow.on('closed', () => { mainWindow = null; });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const current = mainWindow.webContents.getURL();
+    if (url !== current) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+    }
+  });
+  mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
+  mainWindow.loadFile(path.join(REPO_ROOT, 'renderer', 'index.html')).catch((err) => {
+    console.error('[CineVault] Failed to load renderer:', err);
+  });
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    try {
+      ffmpegPath = findFfmpeg({
+        resourcesPath: app.isPackaged ? process.resourcesPath : null,
+        repoRoot: REPO_ROOT,
+        platform: process.platform,
+        arch: process.arch,
+      });
+    } catch (err) {
+      ffmpegPath = null;
+      console.error('[CineVault] ffmpeg not found:', err.message);
+    }
+    try {
+      service = new LibraryService({
+        dataDir: DATA_DIR,
+        ffmpegPath,
+        emit: emitEvent,
+        platform: process.platform,
+        minSizeBytes: process.env.CINEVAULT_MIN_SIZE_MB ? Number(process.env.CINEVAULT_MIN_SIZE_MB) * 1024 * 1024 : undefined,
+      }).init();
+    } catch (err) {
+      console.error('[CineVault] Failed to initialise library service:', err);
+      dialog.showErrorBox('影库管家启动失败', `无法初始化本地影片库：${err.message}\n数据目录：${DATA_DIR}`);
+      app.quit();
+      return;
+    }
+    protocol.handle('cinevault', handleCineVaultRequest);
+    registerIpc();
+    buildMenu();
+    createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (!isMac) app.quit();
+  });
+
+  // Make sure the on-demand llama-server child process never outlives the app.
+  const stopAiRuntime = () => {
+    try { if (service) service.shutdown(); } catch (_) { /* ignore */ }
+    try {
+      if (service && service.ai && service.ai.llama) {
+        const st = service.ai.llama.status();
+        const child = service.ai.llama._child;
+        if (child && st.pid) { try { child.kill('SIGKILL'); } catch (_) { /* ignore */ } }
+        Promise.resolve(service.ai.llama.kill()).catch(() => {});
+      }
+    } catch (_) { /* ignore */ }
+  };
+  app.on('before-quit', stopAiRuntime);
+  process.on('exit', stopAiRuntime);
+}
+
+process.on('uncaughtException', (err) => { console.error('[CineVault] uncaughtException:', err); });
+process.on('unhandledRejection', (err) => { console.error('[CineVault] unhandledRejection:', err); });
