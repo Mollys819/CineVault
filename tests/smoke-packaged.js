@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const net = require('node:net');
+const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(__dirname, 'output');
@@ -166,11 +167,59 @@ class CDP {
   await new Promise((resolve) => aiServer.listen(aiPort, '127.0.0.1', resolve));
   const AI_BASE = `http://127.0.0.1:${aiPort}/v1`;
 
+  // Local mock GitHub Releases server to exercise startup silent auto-check, badge/toast push, and in-app download + SHA-256 verification.
+  const updatePort = await freePort();
+  const mockUpdatePayload = Buffer.concat([Buffer.from('PK\x03\x04CINEVAULT-SMOKE-UPDATE-1.2.0'), crypto.randomBytes(64 * 1024)]);
+  const mockUpdateSha = crypto.createHash('sha256').update(mockUpdatePayload).digest('hex');
+  const updateRequests = [];
+  const updateServer = http.createServer((req, res) => {
+    updateRequests.push({ url: req.url, ua: req.headers['user-agent'] || '', accept: req.headers.accept || '' });
+    if (req.url === '/repos/Mollys819/CineVault/releases/latest') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        tag_name: 'v1.2.0',
+        name: 'CineVault v1.2.0',
+        body: '## v1.2.0 更新亮点\n- 应用内推送提醒与一键直连更新\n- SHA-256 完整性校验与签名保护',
+        html_url: 'https://github.com/Mollys819/CineVault/releases/tag/v1.2.0',
+        published_at: '2026-12-29T00:00:00Z',
+        assets: [
+          {
+            name: 'CineVault-1.2.0-mac-arm64.zip',
+            size: mockUpdatePayload.length,
+            browser_download_url: `http://127.0.0.1:${updatePort}/download/CineVault-1.2.0-mac-arm64.zip`,
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            size: 128,
+            browser_download_url: `http://127.0.0.1:${updatePort}/download/SHA256SUMS.txt`,
+          },
+        ],
+      }));
+      return;
+    }
+    if (req.url === '/download/SHA256SUMS.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`${mockUpdateSha}  CineVault-1.2.0-mac-arm64.zip\n`);
+      return;
+    }
+    if (req.url === '/download/CineVault-1.2.0-mac-arm64.zip') {
+      res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': String(mockUpdatePayload.length) });
+      res.end(mockUpdatePayload);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  await new Promise((resolve) => updateServer.listen(updatePort, '127.0.0.1', resolve));
+  const UPDATE_URL = `http://127.0.0.1:${updatePort}/repos/Mollys819/CineVault/releases/latest`;
+
   const port = await freePort();
   const env = { ...process.env };
   for (const k of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'NODE_USE_ENV_PROXY', 'ELECTRON_RUN_AS_NODE']) delete env[k];
   env.CINEVAULT_DATA_DIR = dataDir;
   env.CINEVAULT_MIN_SIZE_MB = '0';
+  env.CINEVAULT_UPDATE_URL = UPDATE_URL;
+  env.CINEVAULT_UPDATE_CHECK_DELAY_MS = '600';
   let appLog = '';
   console.log(`launching ${APP_BIN} (CDP port ${port}, data ${dataDir})`);
   const child = spawn(APP_BIN, [`--remote-debugging-port=${port}`], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -234,7 +283,7 @@ class CDP {
     };
     await cdp.send('Runtime.enable'); await cdp.send('Log.enable'); await cdp.send('Page.enable');
     await cdp.send('Page.reload', { ignoreCache: true });
-    await waitFor(`Boolean(window.cv && document.querySelector('#poster-grid') && document.querySelector('#version-label') && /1\\.0\\.0/.test(document.querySelector('#version-label').textContent))`, '页面初始化完成', 20000);
+    await waitFor(`Boolean(window.cv && document.querySelector('#poster-grid') && document.querySelector('#version-label') && /1\\.1\\.0/.test(document.querySelector('#version-label').textContent))`, '页面初始化完成', 20000);
 
     // ============================================================ 1. boot / preload / packaged info
     console.log('\n── 1. 打包应用启动、preload 桥、打包信息');
@@ -247,7 +296,7 @@ class CDP {
     const info = await evaluate(`window.cv.invoke('app:info')`);
     evidence.info = info;
     check(info.packaged === true, 'app.isPackaged = true（运行的是打包后的应用）');
-    check(info.name === '影库管家 CineVault' && String(info.version) === '1.0.0', '应用名与版本', `${info.name} ${info.version}`);
+    check(info.name === '影库管家 CineVault' && String(info.version) === '1.1.0', '应用名与版本', `${info.name} ${info.version}`);
     check(info.arch === 'arm64' && info.electron === '45.8.2', 'Electron 45.8.2 / arm64', `electron=${info.electron} chrome=${info.chrome} node=${info.node} arch=${info.arch}`);
     check(typeof info.ffmpegPath === 'string' && info.ffmpegPath === path.join(APP, 'Contents', 'Resources', 'bin', 'mac-arm64', 'ffmpeg'), '打包后从 resources/bin/mac-arm64/ffmpeg 定位 ffmpeg', info.ffmpegPath);
     check(info.ffmpegPath.startsWith(APP), 'ffmpeg 路径位于 .app 包内（非系统/仓库路径）');
@@ -265,10 +314,33 @@ class CDP {
     check(/script-src 'self'/.test(initUi.csp) && /default-src 'self'/.test(initUi.csp), 'CSP 生效（无内联脚本、默认 self）');
     await screenshot('ui-smoke-01-empty.png');
 
-    // ============================================================ 2. settings / add folder
-    console.log('\n── 2. 设置页、添加目录（IPC）、返回海报墙');
-    await click('#nav-settings');
-    await waitFor(`!document.querySelector('#view-settings').classList.contains('hidden')`, '切换到设置页');
+    // ============================================================ 2. settings / in-app updater / add folder
+    console.log('\n── 2. 应用内自动检查更新推送、下载校验、设置页添加目录');
+    const autoBadge = await waitFor(`(() => { const el = document.querySelector('#nav-update-badge'); return (el && !el.classList.contains('hidden') && /1\\.2\\.0/.test(el.textContent)) ? el.textContent.trim() : null; })()`, '启动自动静默检查推送新版红点/角标', 12000);
+    const updaterInitState = await evaluate(`window.cv.invoke('updater:getState')`);
+    evidence.updaterAutoCheck = { badge: autoBadge, status: updaterInitState.status, latestVersion: updaterInitState.latestVersion, expectedSha256: updaterInitState.expectedSha256, requests: updateRequests.slice() };
+    check(autoBadge.includes('1.2.0') && updaterInitState.status === 'available' && updaterInitState.latestVersion === '1.2.0', '启动后自动静默检查更新并推送侧边栏新版角标', `badge=${autoBadge} status=${updaterInitState.status}`);
+    check(updateRequests.some((r) => r.url === '/repos/Mollys819/CineVault/releases/latest' && r.ua === 'CineVault-Updater'), '向 CINEVAULT_UPDATE_URL 发起合规请求（User-Agent: CineVault-Updater）', JSON.stringify(updateRequests[0]));
+
+    await click('#nav-update-badge');
+    await waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && !!document.querySelector('#settings-update-card')`, '点击新版角标跳转到设置页软件更新卡片');
+    const updateCard0 = await evaluate(`({ cardText: document.querySelector('#settings-update-card').innerText.replace(/\\s+/g, ' '), notes: (document.querySelector('#updater-release-notes') || {}).innerText || '', autoChk: Boolean((document.querySelector('#updater-auto-check') || {}).checked), hasMirror: !!document.querySelector('#updater-mirror-input'), hasDownload: !!document.querySelector('#btn-updater-download') })`);
+    check(updateCard0.cardText.includes('v1.1.0') && updateCard0.cardText.includes('v1.2.0') && updateCard0.notes.includes('应用内推送提醒与一键直连更新') && updateCard0.autoChk === true && updateCard0.hasMirror && updateCard0.hasDownload, '设置页「软件更新」卡片展示当前版本 v1.1.0、新版 v1.2.0、更新日志、自动检查开关、镜像输入与下载按钮', updateCard0.notes.slice(0, 80));
+
+    // Mirror save + clear
+    await evaluate(`(() => { const inp = document.querySelector('#updater-mirror-input'); inp.value = 'https://gh-proxy.com'; return true; })()`);
+    await click('[data-settings-action="save-update-mirror"]');
+    const mirrorSaved = await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); return c.updateMirror === 'https://gh-proxy.com/' ? c.updateMirror : null; })()`, '保存更新镜像前缀并规范化', 8000);
+    check(mirrorSaved === 'https://gh-proxy.com/', '保存并规范化 GitHub 加速镜像前缀', mirrorSaved);
+    await click('[data-settings-action="clear-update-mirror"]');
+    await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); return c.updateMirror === '' ? true : null; })()`, '清除更新镜像前缀', 8000);
+
+    // Download update + SHA-256 verification inside packaged app (without triggering install overwrite)
+    await click('#btn-updater-download');
+    const dlState = await waitFor(`(async () => { const s = await window.cv.invoke('updater:getState'); const installBtn = document.querySelector('#btn-updater-install'); const badge = document.querySelector('#nav-update-badge'); return (s.status === 'downloaded' && installBtn && badge && badge.classList.contains('ready')) ? { state: s, badgeText: badge.textContent.trim(), progressText: (document.querySelector('#updater-progress-text') || {}).innerText || '' } : null; })()`, '应用内流式下载更新包并通过 SHA-256 校验', 15000);
+    evidence.updaterDownloaded = { status: dlState.state.status, checksumVerified: dlState.state.checksumVerified, actualSha256: dlState.state.actualSha256, downloadedPath: dlState.state.downloadedPath, badgeText: dlState.badgeText, progressText: dlState.progressText };
+    check(dlState.state.checksumVerified === true && dlState.state.actualSha256 === mockUpdateSha && dlState.state.downloadedPath && fs.existsSync(dlState.state.downloadedPath) && !fs.existsSync(`${dlState.state.downloadedPath}.part`), '应用内流式下载 + SHA-256 校验通过，原子落盘无 .part 残留，展示「立即重启并完成更新」按钮', `${dlState.badgeText} | ${dlState.progressText}`);
+
     const settings0 = await evaluate(`({ text: document.querySelector('#settings-root').innerText, tmdbType: (document.querySelector('#tmdb-key-input') || {}).type, assrtType: (document.querySelector('#assrt-token-input') || {}).type, alignMode: (document.querySelector('#settings-align-mode') || {}).value })`);
     check(settings0.text.includes('TMDB') && settings0.text.includes('ASSRT') && settings0.text.includes('ffmpeg'), '设置页展示数据源与环境信息');
     check(settings0.alignMode === 'standard' && settings0.text.includes('三段 Fast-Seek') && settings0.text.includes('极速模式'), '设置页展示字幕处理模式下拉（默认 standard）及三段 Fast-Seek 说明', `alignMode=${settings0.alignMode}`);
@@ -787,6 +859,7 @@ class CDP {
     if (!exited) { try { child.kill('SIGTERM'); } catch (_) { /* ignore */ } await sleep(1200); }
     if (!exited) { try { child.kill('SIGKILL'); } catch (_) { /* ignore */ } await sleep(300); }
     try { await new Promise((resolve) => aiServer.close(resolve)); } catch (_) { /* ignore */ }
+    try { await new Promise((resolve) => updateServer.close(resolve)); } catch (_) { /* ignore */ }
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }
 

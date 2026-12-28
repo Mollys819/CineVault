@@ -126,6 +126,9 @@
     aiDownload: null,
     aiTest: null,
     aiSemantic: null,
+    updater: null,
+    updaterNotifiedVersion: '',
+    updaterReadyNotifiedVersion: '',
     clearConfirm: false,
     view: 'library',
     statusFilter: 'all',
@@ -293,6 +296,26 @@
     }
     renderActionButtons();
     renderAiBadge();
+    renderUpdaterBadge();
+  }
+
+  function renderUpdaterBadge() {
+    const badge = $('#nav-update-badge');
+    if (!badge) return;
+    const u = state.updater;
+    const show = Boolean(u && (u.updateAvailable || u.status === 'downloaded' || u.status === 'downloading') && u.latestVersion);
+    badge.classList.toggle('hidden', !show);
+    if (!show) {
+      badge.textContent = '';
+      badge.classList.remove('ready');
+      return;
+    }
+    const isReady = u.status === 'downloaded';
+    badge.classList.toggle('ready', isReady);
+    badge.textContent = `⬆ v${u.latestVersion}`;
+    badge.title = isReady
+      ? `新版本 v${u.latestVersion} 已下载并校验完成，点击前往重启更新`
+      : `发现新版本 v${u.latestVersion}，点击前往设置页一键更新`;
   }
 
   function renderAiBadge() {
@@ -931,6 +954,170 @@
   }
 
   // ------------------------------------------------------------------ settings view
+  function updaterStatusBadgeHtml(u) {
+    if (!u) return '<span class="key-badge unset">就绪</span>';
+    if (u.status === 'checking') return '<span class="key-badge unset">检查中…</span>';
+    if (u.status === 'downloading') return `<span class="key-badge set">下载中 ${Math.max(0, Math.min(100, Number(u.percent) || 0))}%</span>`;
+    if (u.status === 'downloaded') return `<span class="key-badge set">v${esc(u.latestVersion)} 已就绪</span>`;
+    if (u.status === 'installing') return '<span class="key-badge set">正在安装更新…</span>';
+    if (u.status === 'available' && u.updateAvailable) return `<span class="key-badge set">发现新版 v${esc(u.latestVersion)}</span>`;
+    if (u.status === 'up-to-date') return '<span class="key-badge set">已是最新</span>';
+    if (u.status === 'error') return '<span class="key-badge unset" style="color:#ffc2c7;border-color:rgba(255,107,118,.4)">检查/下载失败</span>';
+    return '<span class="key-badge unset">未检查</span>';
+  }
+
+  function updaterProgressLine(u) {
+    if (!u) return '';
+    if (u.status === 'downloaded') {
+      const shaText = u.checksumVerified ? ' · SHA-256 校验通过' : '';
+      return `下载完成（${fmtBytes(u.receivedBytes || u.totalBytes || u.assetSize || 0)}）${shaText}，可点击「立即重启并完成更新」`;
+    }
+    if (u.status === 'downloading') {
+      const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
+      const sizeStr = u.totalBytes > 0
+        ? `${fmtBytes(u.receivedBytes || 0)} / ${fmtBytes(u.totalBytes)}`
+        : fmtBytes(u.receivedBytes || 0);
+      const speedStr = u.speedBps > 0 ? ` · ${fmtBytes(u.speedBps)}/s` : '';
+      return `正在下载 ${u.assetName || '更新包'}：${pct}%（${sizeStr}）${speedStr}`;
+    }
+    if (u.status === 'installing') return '正在解压校验新版本，即将重启影库管家…';
+    return '';
+  }
+
+  function updaterCardHtml(cfg) {
+    const u = state.updater || {
+      status: 'idle',
+      currentVersion: (cfg && cfg.version) || (state.info && state.info.version) || '1.1.0',
+      updateAvailable: false,
+    };
+    const curVer = u.currentVersion || (cfg && cfg.version) || '—';
+    const lastChecked = u.lastCheckedAt ? fmtDateTime(u.lastCheckedAt) : '尚未检查';
+    const isBusy = u.status === 'checking' || u.status === 'downloading' || u.status === 'installing';
+    const hasUpdate = Boolean(u.updateAvailable && u.latestVersion);
+    const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
+    const notesText = String(u.releaseNotes || '').trim();
+    const notesPreview = notesText.length > 1600 ? `${notesText.slice(0, 1600)}\n…` : notesText;
+
+    const releaseBoxHtml = hasUpdate ? `
+      <div class="update-release-box ${u.status === 'downloaded' ? 'ready' : ''}" id="updater-release-box">
+        <div class="update-release-head">
+          <span class="update-release-ver">⬆ 新版本 v${esc(u.latestVersion)}</span>
+          ${u.publishedAt ? `<span class="update-release-meta">发布于 ${esc(fmtDateTime(u.publishedAt))}</span>` : ''}
+          ${u.assetName ? `<span class="update-release-meta">· <span class="mono">${esc(u.assetName)}</span>${u.assetSize ? `（${fmtBytes(u.assetSize)}）` : ''}</span>` : ''}
+        </div>
+        ${notesPreview ? `<pre class="update-notes" id="updater-release-notes">${esc(notesPreview)}</pre>` : '<div class="update-release-meta">本次发布未附带详细更新日志。</div>'}
+        ${(u.status === 'downloading' || u.status === 'downloaded' || u.status === 'installing') ? `
+          <div class="update-progress-wrap" id="updater-progress-wrap">
+            <div class="ai-progress ${u.status === 'downloaded' ? 'done' : ''}" id="updater-progress-bar"><i style="width:${pct}%"></i></div>
+            <div class="update-progress-text" id="updater-progress-text">${esc(updaterProgressLine(u))}</div>
+          </div>` : ''}
+      </div>` : '';
+
+    const msgHtml = u.status === 'error' && u.error
+      ? `<div class="update-msg error" id="updater-error-msg">⚠ ${esc(u.error)}</div>`
+      : (u.status === 'up-to-date'
+        ? `<div class="update-msg ok">✓ 当前已是最新版本（v${esc(curVer)}）。</div>`
+        : '');
+
+    const blockedHtml = hasUpdate && u.installBlockedReason
+      ? `<div class="update-msg warn" id="updater-blocked-msg">ℹ ${esc(u.installBlockedReason)}</div>`
+      : '';
+
+    const actionButtons = [
+      `<button class="btn btn-ghost btn-small" id="btn-updater-check" data-settings-action="updater-check" ${isBusy ? 'disabled' : ''}>${u.status === 'checking' ? '正在检查…' : '⟳ 检查更新'}</button>`,
+    ];
+    if (hasUpdate && u.status !== 'downloading' && u.status !== 'downloaded' && u.status !== 'installing') {
+      actionButtons.push(`<button class="btn btn-primary btn-small" id="btn-updater-download" data-settings-action="updater-download">⬇ 下载更新 v${esc(u.latestVersion)}</button>`);
+    }
+    if (u.status === 'downloading') {
+      actionButtons.push('<button class="btn btn-danger btn-small" id="btn-updater-cancel" data-settings-action="updater-cancel">✕ 取消下载</button>');
+    }
+    if (u.status === 'downloaded') {
+      actionButtons.push(`<button class="btn btn-primary btn-small" id="btn-updater-install" data-settings-action="updater-install">⟳ 立即重启并完成更新</button>`);
+    }
+    if (u.releaseUrl) {
+      actionButtons.push('<button class="btn btn-ghost btn-small" data-settings-action="updater-open-release">查看发布页 ↗</button>');
+    }
+
+    return `
+      <section class="card" id="settings-update-card">
+        <div class="card-head">
+          <h2><span class="h-ico">⬆</span>软件更新</h2>
+          <span id="updater-status-badge">${updaterStatusBadgeHtml(u)}</span>
+        </div>
+        <p class="hint">直连 GitHub Releases 检查新版，应用内流式下载更新包并进行 <b>SHA-256 完整性校验</b> 与本地签名校验，一键重启自动替换升级，保留全部影库与配置。网络不佳时可在下方填写可选 GitHub 加速镜像前缀。</p>
+        <div class="info-grid">
+          <div class="k">当前版本</div><div class="v"><b>v${esc(curVer)}</b>${u.platform ? ` · ${esc(u.platform)}/${esc(u.arch || '')}` : ''}${u.isPortable ? ' · Portable 便携版' : ''}</div>
+          <div class="k">最近检查</div><div class="v" id="updater-last-checked">${esc(lastChecked)}</div>
+        </div>
+        ${releaseBoxHtml}
+        ${msgHtml}
+        ${blockedHtml}
+        <div class="card-actions">${actionButtons.join('')}</div>
+        <div class="update-prefs">
+          <label class="update-toggle">
+            <input type="checkbox" id="updater-auto-check" data-settings-action="updater-auto-check" ${cfg.autoCheckUpdates !== false ? 'checked' : ''}>
+            <span>启动时自动静默检查更新（离线或超时不打扰）</span>
+          </label>
+          <div class="key-row">
+            <input class="input" id="updater-mirror-input" type="text" autocomplete="off" spellcheck="false" value="${esc(cfg.updateMirror || '')}" placeholder="可选 GitHub 下载加速镜像前缀，如 https://gh-proxy.com/（留空直连）">
+            <button class="btn btn-accent btn-small" data-settings-action="save-update-mirror">保存镜像</button>
+            <button class="btn btn-ghost btn-small" data-settings-action="clear-update-mirror" ${cfg.updateMirror ? '' : 'disabled'}>清除</button>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  function updateUpdaterProgressDom(u) {
+    if (!u) return;
+    const bar = $('#updater-progress-bar');
+    const txt = $('#updater-progress-text');
+    const badgeWrap = $('#updater-status-badge');
+    if (badgeWrap) badgeWrap.innerHTML = updaterStatusBadgeHtml(u);
+    if (!bar || !txt) return;
+    const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
+    const fill = bar.querySelector('i');
+    if (fill) fill.style.width = `${pct}%`;
+    bar.classList.toggle('done', u.status === 'downloaded');
+    txt.textContent = updaterProgressLine(u);
+  }
+
+  function rerenderUpdaterCard() {
+    const existing = $('#settings-update-card');
+    if (!existing || !state.config) return;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = updaterCardHtml(state.config).trim();
+    const next = tmp.firstElementChild;
+    if (next) existing.replaceWith(next);
+  }
+
+  function applyUpdaterState(next, { notify = true } = {}) {
+    const prev = state.updater;
+    state.updater = next || null;
+    renderUpdaterBadge();
+    if (state.view === 'settings') {
+      const sameDownloading = prev && next && prev.status === 'downloading' && next.status === 'downloading' && $('#updater-progress-bar');
+      if (sameDownloading) updateUpdaterProgressDom(next);
+      else rerenderUpdaterCard();
+    }
+    if (!notify || !next) return;
+    if (next.updateAvailable && next.latestVersion && next.status === 'available' && state.updaterNotifiedVersion !== next.latestVersion) {
+      state.updaterNotifiedVersion = next.latestVersion;
+      showToast(`发现新版本 v${next.latestVersion}，可在「设置与数据源 → 软件更新」一键下载更新`, 'info', 6000);
+    } else if (next.status === 'downloaded' && next.latestVersion && state.updaterReadyNotifiedVersion !== next.latestVersion) {
+      state.updaterReadyNotifiedVersion = next.latestVersion;
+      showToast(`新版本 v${next.latestVersion} 已下载并校验通过，前往设置页即可一键重启更新`, 'success', 6000);
+    }
+  }
+
+  function jumpToUpdaterCard() {
+    switchView('settings');
+    setTimeout(() => {
+      const card = $('#settings-update-card');
+      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 30);
+  }
+
   function renderSettings() {
     const root = $('#settings-root');
     if (!root || !state.config) return;
@@ -967,6 +1154,8 @@
         <p class="hint"><b>多级智能扫描</b>：第 1 级先浅层（目录自身 + 1～2 层）寻找名为「电影 / Movies / Movie / Films / 影视 / 影片」的文件夹，找到就只扫描该电影目录（其下所有子目录都会递归）；找不到才进入第 2 级回退全盘递归，并自动跳过相机/手机媒体目录（DCIM、Blackmagic cam、Camera、Screenshots…）与流水号文件名（A001_…、DSC…、IMG_…、VID_…、lv_0_…）。每个目录可在上方切换「智能优先」或「强制全盘扫描」。支持 <span class="mono">.mp4 .mkv .avi .mov .wmv .flv .ts .m2ts .webm .rmvb</span>，忽略小于 50MB 的文件、sample / trailer 样片和隐藏目录；增量扫描只处理新增或变化的文件。同目录外挂字幕（<span class="mono">片名.srt / 片名.zh.srt / .ass</span> 等）自动识别。</p>
         ${foldersHtml}
       </section>
+
+      ${updaterCardHtml(cfg)}
 
       <section class="card">
         <div class="card-head"><h2><span class="h-ico">✦</span>豆瓣刮削 + IMDb 兜底（免代理、免 Key）</h2><span class="key-badge set">已启用</span></div>
@@ -2243,7 +2432,13 @@
   // ------------------------------------------------------------------ events
   function bindEvents() {
     // Sidebar navigation
-    $$('.nav-item').forEach((el) => el.addEventListener('click', () => switchView(el.dataset.view)));
+    $$('.nav-item').forEach((el) => el.addEventListener('click', (e) => {
+      if (e.target && e.target.closest('#nav-update-badge')) {
+        jumpToUpdaterCard();
+        return;
+      }
+      switchView(el.dataset.view);
+    }));
 
     // Library action buttons (sidebar + topbar)
     $('#btn-scan').addEventListener('click', (e) => onScanButton(e.currentTarget));
@@ -2396,8 +2591,77 @@
       else if (act === 'open-data') await withBtnBusy(btn, async () => { await invoke('data:openFolder'); });
       else if (act === 'scan-all') await onScanButton(btn);
       else if (act === 'scrape-missing') await onScrapeButton(btn);
+      else if (act === 'updater-check') {
+        await withBtnBusy(btn, async () => {
+          const st = await invoke('updater:check', { silent: false });
+          applyUpdaterState(st, { notify: false });
+          if (st && st.status === 'available' && st.updateAvailable) {
+            state.updaterNotifiedVersion = st.latestVersion || '';
+            showToast(`发现新版本 v${st.latestVersion}，可点击「下载更新」应用内直连升级`, 'info', 5200);
+          } else if (st && st.status === 'up-to-date') {
+            showToast(`当前已是最新版本（v${st.currentVersion}）`, 'success', 3600);
+          } else if (st && st.status === 'error') {
+            showToast(`检查更新失败：${st.error || '未知错误'}`, 'error', 6000);
+          }
+        });
+      } else if (act === 'updater-download') {
+        await withBtnBusy(btn, async () => {
+          const st = await invoke('updater:download');
+          applyUpdaterState(st, { notify: false });
+          if (st && st.status === 'downloaded') {
+            state.updaterReadyNotifiedVersion = st.latestVersion || '';
+            showToast(`新版本 v${st.latestVersion} 下载并校验完成，点击「立即重启并完成更新」即可升级`, 'success', 5600);
+          } else if (st && st.status === 'error') {
+            showToast(`下载更新失败：${st.error || '未知错误'}`, 'error', 6400);
+          }
+        });
+      } else if (act === 'updater-cancel') {
+        await withBtnBusy(btn, async () => {
+          const st = await invoke('updater:cancel');
+          applyUpdaterState(st, { notify: false });
+          showToast('已取消更新下载', 'info', 3400);
+        });
+      } else if (act === 'updater-install') {
+        await withBtnBusy(btn, async () => {
+          await invoke('updater:install');
+          showToast('正在准备安装新版本并重启影库管家…', 'info', 5000);
+        });
+      } else if (act === 'updater-open-release') {
+        const url = state.updater && state.updater.releaseUrl;
+        if (url) await withBtnBusy(btn, async () => { await invoke('shell:openExternal', url); });
+      } else if (act === 'save-update-mirror') {
+        await withBtnBusy(btn, async () => {
+          const input = $('#updater-mirror-input');
+          const val = input ? input.value.trim() : '';
+          const cfg = await invoke('config:update', { updateMirror: val });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast(val ? `已保存 GitHub 更新加速镜像：${cfg.updateMirror}` : '已清空更新加速镜像（将直连 GitHub）', 'success', 4200);
+        });
+      } else if (act === 'clear-update-mirror') {
+        await withBtnBusy(btn, async () => {
+          const cfg = await invoke('config:update', { updateMirror: '' });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast('已清除更新加速镜像，恢复直连 GitHub', 'info', 3600);
+        });
+      }
     });
     $('#settings-root').addEventListener('change', async (e) => {
+      const autoChk = e.target.closest('[data-settings-action="updater-auto-check"]');
+      if (autoChk) {
+        const checked = Boolean(autoChk.checked);
+        try {
+          const cfg = await invoke('config:update', { autoCheckUpdates: checked });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast(checked ? '已开启启动时自动静默检查更新' : '已关闭启动时自动检查更新（仍可随时手动检查）', 'info', 3600);
+        } catch (err) {
+          showToast((err && err.message) || '保存自动更新设置失败', 'error', 5200);
+          renderSettings();
+        }
+        return;
+      }
       const alignSel = e.target.closest('[data-settings-action="align-mode"]');
       if (alignSel) {
         const mode = alignSel.value;
@@ -2430,6 +2694,7 @@
       if (e.key !== 'Enter') return;
       if (e.target && e.target.id === 'tmdb-key-input') { const b = $('[data-settings-action="save-tmdb"]', $('#settings-root')); if (b) b.click(); }
       if (e.target && e.target.id === 'assrt-token-input') { const b = $('[data-settings-action="save-assrt"]', $('#settings-root')); if (b) b.click(); }
+      if (e.target && e.target.id === 'updater-mirror-input') { const b = $('[data-settings-action="save-update-mirror"]', $('#settings-root')); if (b) b.click(); }
     });
 
     // Modal root: backdrop click, buttons, rematch input
@@ -2527,6 +2792,8 @@
         renderAiBadge();
         if (state.view === 'ai') renderAiPanel();
         if (state.view === 'settings') renderSettings();
+      } else if (type === 'updater:state') {
+        applyUpdaterState(payload, { notify: true });
       } else if (type === 'library:updated') scheduleRefresh(300);
       else if (type === 'config:updated') {
         state.config = payload;
@@ -2535,12 +2802,14 @@
     });
 
     try {
-      const [config, movies, jobs, info] = await Promise.all([
+      const [config, movies, jobs, info, updaterState] = await Promise.all([
         invoke('config:get'), invoke('library:list'), invoke('jobs:getStatus'), invoke('app:info'),
+        invoke('updater:getState').catch(() => null),
       ]);
       state.config = config;
       state.movies = Array.isArray(movies) ? movies : [];
       state.info = info || null;
+      state.updater = updaterState || null;
       for (const t of ['scan', 'scrape', 'align', 'pipeline']) {
         const j = jobs && jobs[t];
         state.jobs[t] = j && (j.status === 'running' || j.status === 'paused') ? j : { status: 'idle' };
@@ -2551,6 +2820,7 @@
         : (state.jobs.pipeline && state.jobs.pipeline.scan && state.jobs.pipeline.scan.movieDirNotice ? state.jobs.pipeline.scan : null);
       if (liveScan) setScanNotice(liveScan);
       renderAll();
+      if (updaterState) applyUpdaterState(updaterState, { notify: true });
       refreshAiState(true);
     } catch (err) {
       console.error('[CineVault] init failed', err);

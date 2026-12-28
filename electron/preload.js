@@ -16,6 +16,7 @@ const ALLOWED = new Set([
   'ai:modelDownloadStart', 'ai:modelDownloadPause', 'ai:modelDownloadCancel', 'ai:installRuntime', 'ai:useOllama', 'ai:pullOllama',
   'ai:testConnection', 'ai:semanticSearch', 'ai:translateMovie', 'ai:guessMovie', 'ai:subtitleCheck',
   'play:external', 'jobs:getStatus',
+  'updater:getState', 'updater:check', 'updater:download', 'updater:cancel', 'updater:install',
   'shell:openExternal', 'shell:showItemInFolder', 'data:openFolder', 'app:info',
 ]);
 

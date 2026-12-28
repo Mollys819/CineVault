@@ -21,6 +21,10 @@
   - ⚪ **缺字幕**：无可用外挂字幕，自动检索无结果时提示到 SubHD 手动查找。
   详情页支持手动 `±0.1s / ±0.5s` 微调、「重新检查对齐」（同样按片长走三段 Fast-Seek）与一键还原原始字幕；海报墙支持按当前模式执行「一键校准字幕 / 一键极速配字幕」批量任务。
 - **一键清空片库（绝不删硬盘文件）**：侧栏「🗑 一键清空片库」按钮，二次确认弹窗写明「仅清空软件内的影片索引与缓存海报，绝不会删除你硬盘里的任何电影或字幕文件」，可勾选「同时移除已添加的扫描目录」（默认不勾选）。确认后安全中止运行中/暂停的队列并清理断点任务文件（世代计数防在途任务回写 `library.json` 与 `covers/`），清空影片索引与缓存海报；**不触碰硬盘上任何原始视频、本地字幕或 `.bak` 文件**；默认保留扫描目录与已保存的密钥。
+- **应用内更新推送与一键直连更新（`v1.1.0` 新增，零额外依赖）**：
+  - **自动推送提醒**：启动约 4 秒后静默直连 GitHub Releases API（`Mollys819/CineVault/releases/latest`）进行 SemVer 版本比对；检测到新版时在侧边栏「设置与数据源」展示 `⬆ vX.Y.Z` 徽标并弹出轻量提示（离线或超时静默忽略，不打扰使用），可在设置页关闭自动检查；
+  - **应用内下载与 SHA-256 校验**：设置页「软件更新」卡片展示新版本号、更新日志与下载进度，支持可选 GitHub 加速镜像前缀（`updateMirror`，仅接受 `http://`/`https://`）和取消下载；流式下载到 `<dataDir>/updates/<version>/` 的 `.part` 临时文件并自动比对 `SHA256SUMS.txt`（或 `asset.digest`），校验通过后原子改名，校验失败自动删包并报错；
+  - **一键重启原子替换**：点击「立即重启并完成更新」后，macOS 自动以 `ditto -x -k` 解压并通过 `codesign --verify --deep --strict` 校验签名，由独立脚本等待旧进程退出后备份原 `.app`、原子替换、清理隔离属性（`xattr -cr`）并 `open -n` 重启（失败自动回滚；若从只读 `.dmg` 卷或 AppTranslocation 启动会提示先拖入「应用程序」）；Windows 区分便携版（校验 PE 文件头替换 `.exe`）与解压版（`Expand-Archive` 替换程序文件，保留 `CineVaultData/` 与 `%APPDATA%` 全部影库数据），失败自动回滚。
 - **AI 智能助手（可选，双模式：本地小模型 / 云端 API）**：侧栏「🤖 AI 智能助手」独立面板，关闭时不影响任何经典流程。
   - **开与不开对比**：暂不开启（经典模式）照常多级扫盘、豆瓣/IMDb 刮削、迅雷配字幕与音轨对轴，零额外下载与内存占用；开启后多出 4 项能力：① 怪异/拼音/无规则文件名语义猜片名；② 英文简介自动译中文；③ 海报墙自然语言「✦ AI 语义找片」；④ 详情页「AI 字幕抽检」（机翻/错片/时间轴抽检）。
   - **配置分级评估**（不扫描硬盘）：手动选择档位（8GB 及以下轻薄本 / 16GB 主流电脑或 M 系 Mac / 32GB+ 高配主机），或点「一键检测本机配置」（主进程仅读取 `os.totalmem()`、`os.cpus()`、`process.arch/platform` 与是否已安装本机 Ollama）。<16GB 直接主推云端 API 并提示本地模型会卡顿发热；≥16GB 推荐本地小模型（1.5B 或 3B），随时可改用云端 API 或关闭。
@@ -49,7 +53,7 @@ tests/               自动化测试（见下）与输出 tests/output/
 
 - 默认数据目录：macOS `~/Library/Application Support/CineVault/data`，Windows `%APPDATA%\CineVault\data`；
 - 环境变量 `CINEVAULT_DATA_DIR` 可指定任意数据目录；Windows 便携版运行时自动使用 `<exe 所在目录>\CineVaultData`；
-- 目录内包含 `library.json`（影片库）、`config.json`（扫描目录与 `scanMode`、字幕处理模式 `alignMode: 'standard' | 'subtitle-only'`、可选 TMDB Key / ASSRT Token、AI 模式与云端 API Key）、`scan-job.json` / `scrape-job.json` / `align-job.json` / `pipeline-job.json`（运行中任务断点）、`covers/`（海报缓存）、`cache/`（豆瓣/IMDb 详情缓存）、`subtitles/`（只读磁盘时的字幕回退目录）、`ai/models/`（GGUF 模型）、`ai/runtime/`（llama.cpp 运行时）。
+- 目录内包含 `library.json`（影片库）、`config.json`（扫描目录与 `scanMode`、字幕处理模式 `alignMode: 'standard' | 'subtitle-only'`、自动更新开关 `autoCheckUpdates` 与加速镜像 `updateMirror`、可选 TMDB Key / ASSRT Token、AI 模式与云端 API Key）、`scan-job.json` / `scrape-job.json` / `align-job.json` / `pipeline-job.json`（运行中任务断点）、`covers/`（海报缓存）、`cache/`（豆瓣/IMDb 详情缓存）、`subtitles/`（只读磁盘时的字幕回退目录）、`updates/`（应用内更新下载与暂存目录）、`ai/models/`（GGUF 模型）、`ai/runtime/`（llama.cpp 运行时）。
 - 密钥（TMDB Key、ASSRT Token、云端 AI API Key）只写入本地 `config.json`，界面与接口仅回显「是否已配置」；「一键清空片库」不会删除密钥与扫描目录（除非勾选移除目录）。
 
 ## 开发运行
@@ -73,11 +77,12 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
 ## 自动化测试
 
 ```bash
-node tests/run-all.js          # 离线 6 个套件：filename / subtitle-codec / cid / audio-align / ai / service
+node tests/run-all.js          # 离线 7 个套件：filename / subtitle-codec / cid / audio-align / ai / service / updater
 node tests/run-all.js --live   # 追加 live-network（真实 IMDb / 豆瓣 / 迅雷 / 海报 / 字幕下载，必须清代理）
-node tests/smoke-packaged.js   # 打包后 macOS 冒烟（先构建 dist/mac-arm64/CineVault.app；真实启动应用并驱动 UI 全流程）
+node tests/smoke-packaged.js   # 打包后 macOS 冒烟（先构建 dist/mac-arm64/CineVault.app；真实启动应用并驱动 UI 全流程含应用内更新）
 ```
 
+- `tests/updater.test.js`：SemVer 解析与比较、GitHub 镜像前缀校验与安全拼接、跨平台产物筛选（macOS arm64/x64 zip、Windows portable.exe/zip）、本地模拟 Release Server 检查更新/流式下载/SHA-256 校验与损坏删包/取消下载、安装前置保护（源码开发模式、`/Volumes/`、`/AppTranslocation/`）、macOS `codesign` 校验与替换脚本、Windows Portable/Zip 替换脚本、`gen-checksums.js` 与配置持久化。
 - `tests/ai.test.js`（别名 `tests/test-ai.js`）：AI 配置分级推荐、模型商店预设与 ModelScope URL、下载器 `.part` 断点续传/暂停/取消（本地 HTTP 模拟）、llama.cpp 运行时探测与镜像 URL、Ollama 检测、OpenAI 兼容协议、云端 Key 不回显、4 项能力（文件名猜名/翻译/语义找片/字幕抽检）的请求与解析（`--live` 下含真实网络检查）。
 - `audio-align`：覆盖短片全片对轴与 1200s 合成长片三段 Fast-Seek 抽样对轴（准确 🟢、整体滞后 +4.5s 🟡、25→23.976fps 帧率漂移 🟡、假字幕 🔴、分段撕裂 🔴、无索引容器降级全片及提取耗时对比）。
 - `filename` 覆盖真实异常文件名清洗（站点前缀、连写 `BD中字`、括号内片名）与相机流水号识别；`service` 覆盖多级扫描（检测「电影」目录仅扫该目录、浅层未找到回退全盘并跳过 DCIM/相机片段）、豆瓣 403/429 指数退避与 `doubanBlockedUntil`、IMDb 兜底、两阶段配字幕/对轴解耦、标准模式 vs 极速模式（🔵 已配字幕及切回标准自动升级）、CD1/CD2 分片字幕降权、1200s 长片 Fast-Seek 路由、三阶段一键流水线（含暂停/续传/断点文件）、`clearLibrary` 清空后片库归零、取消中队列不回写、磁盘原始视频与字幕字节不变、清空后海报不回写等。
@@ -97,8 +102,9 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   CSC_IDENTITY_AUTO_DISCOVERY=false \
   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
   ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ \
-  npm run dist:mac        # dist/CineVault-1.0.0-mac-arm64.dmg（及 .zip）
-npm run dist:win          # dist/CineVault-1.0.0-win-x64.zip 与 CineVault-1.0.0-win-x64-portable.exe
+  npm run dist:mac        # dist/CineVault-1.1.0-mac-arm64.dmg（及 .zip）
+npm run dist:win          # dist/CineVault-1.1.0-win-x64.zip 与 CineVault-1.1.0-win-x64-portable.exe
+npm run checksums         # 扫描 dist/ 当前版本正式产物并生成 dist/SHA256SUMS.txt（发布 Release 时一并上传）
 ```
 
 - macOS 包已在打包阶段通过 `scripts/after-pack-mac.js` 附带完整本地临时签名（ad-hoc signature，且经 `codesign --verify --deep --strict` 校验，不会误报「App 已被修改或者已损坏」）；因未做 Apple 开发者公证，首次从网络下载打开如遇「无法验证」提示，可在 **系统设置 → 隐私与安全性 → 仍要打开** 放行（或运行 `xattr -cr /Applications/CineVault.app`）；

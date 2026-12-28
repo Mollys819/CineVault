@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Run all automated test suites in order.
- *   node tests/run-all.js            → offline suites (filename, subtitle-codec, cid, audio-align, ai, service)
+ *   node tests/run-all.js            → offline suites (filename, subtitle-codec, cid, audio-align, ai, service, updater)
  *   node tests/run-all.js --live     → also runs live-network (real Douban / Xunlei / IMDb / poster / subtitle download, no proxy)
  *                                      and live ModelScope HEAD checks inside the ai suite
  *   CINEVAULT_LIVE=1 node tests/run-all.js  → same as --live
@@ -21,6 +21,7 @@ const suites = [
   'audio-align',
   'ai',
   'service',
+  'updater',
   ...(live ? ['live-network'] : []),
 ];
 

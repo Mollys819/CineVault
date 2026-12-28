@@ -1,6 +1,6 @@
 {
   "name": "cinevault",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "影库管家 CineVault — 本地/外接硬盘电影海报墙、免代理字幕匹配与音轨自动对轴桌面应用",
   "main": "electron/main.js",
   "author": "CineVault",
@@ -10,6 +10,7 @@
     "start": "electron .",
     "icons": "node scripts/gen-icons.js",
     "prepare:ffmpeg": "node scripts/prepare-ffmpeg.js",
+    "checksums": "node scripts/gen-checksums.js",
     "test": "node tests/run-all.js",
     "test:live": "node tests/run-all.js --live",
     "dist:mac": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64",

@@ -23,6 +23,7 @@ const {
 const { probeMedia, launchPlayer } = require('./media');
 const { HttpClient } = require('./http-client');
 const { AiService, normalizeAiConfig, publicAiConfig } = require('./ai-service');
+const { normalizeUpdateMirror } = require('./updater');
 
 const SUB_EXTS = ['srt', 'ass', 'ssa'];
 const DOWNLOAD_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -110,7 +111,15 @@ class LibraryService {
     this.cacheDir = path.join(this.dataDir, 'cache');
     this.subtitleFallbackDir = path.join(this.dataDir, 'subtitles');
     this.library = { version: 1, movies: {} };
-    this.config = { folders: [], tmdbKey: '', assrtToken: '', alignMode: 'standard', ai: normalizeAiConfig(null) };
+    this.config = {
+      folders: [],
+      tmdbKey: '',
+      assrtToken: '',
+      alignMode: 'standard',
+      autoCheckUpdates: true,
+      updateMirror: '',
+      ai: normalizeAiConfig(null),
+    };
     this.ai = null;
     this.scanJob = null;
     this.scrapeJob = null;
@@ -141,11 +150,15 @@ class LibraryService {
 
     const cfg = readJsonSync(this.configPath, null);
     if (cfg && typeof cfg === 'object') {
+      let safeMirror = '';
+      try { safeMirror = normalizeUpdateMirror(cfg.updateMirror); } catch (_) { safeMirror = ''; }
       this.config = {
         folders: Array.isArray(cfg.folders) ? cfg.folders.filter((f) => f && f.path) : [],
         tmdbKey: typeof cfg.tmdbKey === 'string' ? cfg.tmdbKey : '',
         assrtToken: typeof cfg.assrtToken === 'string' ? cfg.assrtToken : '',
         alignMode: normAlignMode(cfg.alignMode),
+        autoCheckUpdates: cfg.autoCheckUpdates === undefined ? true : Boolean(cfg.autoCheckUpdates),
+        updateMirror: safeMirror,
         ai: normalizeAiConfig(cfg.ai),
       };
     }
@@ -279,6 +292,8 @@ class LibraryService {
       tmdbKeySet: Boolean(this.config.tmdbKey),
       assrtTokenSet: Boolean(this.config.assrtToken),
       alignMode: normAlignMode(this.config.alignMode),
+      autoCheckUpdates: this.config.autoCheckUpdates !== false,
+      updateMirror: this.config.updateMirror || '',
       imdbFallback: true,
       doubanBlockedUntil: this._doubanBlockedUntil(),
       ai: publicAiConfig(this.config.ai),
@@ -310,13 +325,22 @@ class LibraryService {
     };
   }
 
-  updateSettings({ tmdbKey, assrtToken, clearTmdbKey = false, clearAssrtToken = false, alignMode = undefined } = {}) {
+  updateSettings({
+    tmdbKey, assrtToken, clearTmdbKey = false, clearAssrtToken = false,
+    alignMode = undefined, autoCheckUpdates = undefined, updateMirror = undefined,
+  } = {}) {
     if (clearTmdbKey) this.config.tmdbKey = '';
     else if (typeof tmdbKey === 'string' && tmdbKey.trim()) this.config.tmdbKey = tmdbKey.trim();
     if (clearAssrtToken) this.config.assrtToken = '';
     else if (typeof assrtToken === 'string' && assrtToken.trim()) this.config.assrtToken = assrtToken.trim();
     if (alignMode !== undefined && alignMode !== null && alignMode !== '') {
       this.config.alignMode = normAlignMode(alignMode);
+    }
+    if (autoCheckUpdates !== undefined && autoCheckUpdates !== null) {
+      this.config.autoCheckUpdates = Boolean(autoCheckUpdates);
+    }
+    if (updateMirror !== undefined && updateMirror !== null) {
+      this.config.updateMirror = normalizeUpdateMirror(updateMirror);
     }
     this._saveConfig();
     if (this.tmdb) this.tmdb.apiKey = this.config.tmdbKey;

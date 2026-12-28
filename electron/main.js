@@ -8,6 +8,7 @@ const {
 } = require('electron');
 const { LibraryService } = require('../src/core/library-service');
 const { findFfmpeg } = require('../src/core/media');
+const { AppUpdater } = require('../src/core/updater');
 
 const isMac = process.platform === 'darwin';
 const REPO_ROOT = path.join(__dirname, '..');
@@ -36,6 +37,9 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow = null;
 let service = null;
+let updater = null;
+let autoCheckTimer = null;
+let autoCheckScheduled = false;
 let ffmpegPath = null;
 
 function emitEvent(type, payload) {
@@ -205,6 +209,11 @@ function registerIpc() {
   handle('ai:subtitleCheck', (movieId) => service.aiSubtitleCheck(movieId));
   handle('play:external', (movieId) => service.launchExternalPlayer(movieId));
   handle('jobs:getStatus', () => service.getJobsStatus());
+  handle('updater:getState', () => updater.getState());
+  handle('updater:check', (opts) => updater.checkForUpdates(opts || {}));
+  handle('updater:download', () => updater.downloadUpdate());
+  handle('updater:cancel', () => updater.cancelDownload());
+  handle('updater:install', () => updater.quitAndInstall());
   handle('shell:openExternal', async (url) => {
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('仅支持打开 http/https 链接');
     await shell.openExternal(url);
@@ -280,6 +289,21 @@ function createWindow() {
     },
   });
   mainWindow.once('ready-to-show', () => { try { mainWindow.show(); } catch (_) { /* ignore */ } });
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (autoCheckScheduled || !updater || !service) return;
+    autoCheckScheduled = true;
+    const cfg = service.getConfig();
+    if (cfg && cfg.autoCheckUpdates === false) return;
+    const rawDelay = Number(process.env.CINEVAULT_UPDATE_CHECK_DELAY_MS);
+    const delayMs = Number.isFinite(rawDelay) && rawDelay >= 200 ? rawDelay : 4000;
+    autoCheckTimer = setTimeout(() => {
+      autoCheckTimer = null;
+      if (!updater || !service) return;
+      const curCfg = service.getConfig();
+      if (curCfg && curCfg.autoCheckUpdates === false) return;
+      updater.checkForUpdates({ silent: true }).catch(() => {});
+    }, delayMs);
+  });
   mainWindow.on('closed', () => { mainWindow = null; });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
@@ -336,6 +360,18 @@ if (!gotLock) {
       app.quit();
       return;
     }
+    updater = new AppUpdater({
+      currentVersion: app.getVersion(),
+      dataDir: DATA_DIR,
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+      platform: process.platform,
+      arch: process.arch,
+      updateUrl: process.env.CINEVAULT_UPDATE_URL || undefined,
+      getMirror: () => (service && service.config ? service.config.updateMirror : ''),
+      emit: (st) => emitEvent('updater:state', st),
+      quitAppFn: () => app.quit(),
+    });
     protocol.handle('cinevault', handleCineVaultRequest);
     registerIpc();
     buildMenu();
@@ -351,6 +387,7 @@ if (!gotLock) {
 
   // Make sure the on-demand llama-server child process never outlives the app.
   const stopAiRuntime = () => {
+    if (autoCheckTimer) { clearTimeout(autoCheckTimer); autoCheckTimer = null; }
     try { if (service) service.shutdown(); } catch (_) { /* ignore */ }
     try {
       if (service && service.ai && service.ai.llama) {
