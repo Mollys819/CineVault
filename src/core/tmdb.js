@@ -9,23 +9,46 @@ const { scoreDoubanCandidate } = require('./douban');
 const BASE = 'https://api.tmdb.org/3';
 const IMG_BASE = 'https://image.tmdb.org/t/p/w500';
 
+function normalizeTmdbLang(lang) {
+  const s = String(lang || '').trim();
+  if (!s || s === 'auto') return 'zh-CN';
+  if (s === 'en') return 'en-US';
+  if (s === 'ja') return 'ja-JP';
+  if (s === 'ko') return 'ko-KR';
+  return s;
+}
+
 class TmdbClient {
-  constructor({ http = null, apiKey = '', fetchImpl = null } = {}) {
+  constructor({ http = null, apiKey = '', language = 'zh-CN', timeoutMs = 12000, fetchImpl = null } = {}) {
     this.http = http || new HttpClient({ fetchImpl: fetchImpl || undefined });
     this.apiKey = String(apiKey || '').trim();
+    this.language = normalizeTmdbLang(language);
+    this.timeoutMs = timeoutMs || 12000;
     this.stats = { search: 0, detail: 0, poster: 0 };
   }
 
   get configured() { return Boolean(this.apiKey); }
 
   _params(extra) {
-    return new URLSearchParams({ api_key: this.apiKey, language: 'zh-CN', ...extra }).toString();
+    return new URLSearchParams({ api_key: this.apiKey, language: this.language || 'zh-CN', ...extra }).toString();
+  }
+
+  async testConnection() {
+    if (!this.apiKey) return { ok: false, error: '未配置 TMDB API Key' };
+    const t0 = Date.now();
+    try {
+      const url = `${BASE}/configuration?${this._params({})}`;
+      const data = await this.http.request(url, { headers: { Accept: 'application/json' }, timeoutMs: this.timeoutMs });
+      return { ok: Boolean(data && data.images), latencyMs: Date.now() - t0, sample: 'OK' };
+    } catch (e) {
+      return { ok: false, latencyMs: Date.now() - t0, error: e.message };
+    }
   }
 
   async search(query) {
     if (!this.apiKey) return [];
     const url = `${BASE}/search/movie?${this._params({ query: String(query || '').trim(), include_adult: 'false' })}`;
-    const data = await this.http.request(url, { headers: { Accept: 'application/json' }, timeoutMs: 15000 });
+    const data = await this.http.request(url, { headers: { Accept: 'application/json' }, timeoutMs: this.timeoutMs });
     this.stats.search += 1;
     return (data.results || []).map((r) => ({
       source: 'tmdb',
@@ -44,7 +67,7 @@ class TmdbClient {
   async getDetail(id) {
     if (!this.apiKey) throw new Error('未配置 TMDB API Key');
     const url = `${BASE}/movie/${encodeURIComponent(String(id))}?${this._params({ append_to_response: 'credits' })}`;
-    const d = await this.http.request(url, { headers: { Accept: 'application/json' }, timeoutMs: 15000 });
+    const d = await this.http.request(url, { headers: { Accept: 'application/json' }, timeoutMs: this.timeoutMs });
     this.stats.detail += 1;
     if (!d || d.id === undefined) throw new Error('TMDB 详情数据无效');
     const crew = (d.credits && Array.isArray(d.credits.crew)) ? d.credits.crew : [];
@@ -93,4 +116,4 @@ class TmdbClient {
   }
 }
 
-module.exports = { TmdbClient };
+module.exports = { TmdbClient, normalizeTmdbLang };

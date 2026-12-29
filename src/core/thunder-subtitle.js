@@ -4,6 +4,7 @@
 
 const { HttpClient } = require('./http-client');
 const { sleep, sha1Hex, clamp } = require('./util');
+const { scoreLanguageForTarget } = require('./subtitle-lang');
 
 const API = 'https://api-shoulei-ssl.xunlei.com/oracle/subtitle';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -38,7 +39,10 @@ function normalizeThunderItem(item, query) {
   };
 }
 
-function languageScore(languages, text) {
+function languageScore(languages, text, targetLang = 'zh-CN') {
+  if (targetLang && targetLang !== 'zh-CN') {
+    return scoreLanguageForTarget(languages, text, targetLang);
+  }
   const joined = `${(languages || []).join(' ')} ${text || ''}`;
   let s = 0;
   const simplified = /简体|简中|简英|中英双字|中英字幕|双语|chs|gb/i.test(joined);
@@ -59,11 +63,11 @@ const CD_SPLIT_VIDEO_RE = /cd\s*[12]|part\s*1/i;
 const CD_SPLIT_LONG_MOVIE_MIN_SEC = 3600; // > 60 minutes
 
 /**
- * Rank subtitle candidates: CID hash match >> Chinese language >> duration closeness >> format.
+ * Rank subtitle candidates: CID hash match >> target language >> duration closeness >> format.
  * For a single-file movie longer than 60 minutes, split-disc subtitles (CD1/CD2) are penalised so a
  * half-movie subtitle does not outrank a complete one (e.g. Before Sunrise 1995).
  */
-function rankThunderCandidates(list, { localCid = '', durationSec = 0, fileName = '' } = {}) {
+function rankThunderCandidates(list, { localCid = '', durationSec = 0, fileName = '', targetLang = 'zh-CN' } = {}) {
   const local = String(localCid || '').toUpperCase();
   const dur = Number(durationSec) || 0;
   const videoHasPart = CD_SPLIT_VIDEO_RE.test(String(fileName || ''));
@@ -73,7 +77,7 @@ function rankThunderCandidates(list, { localCid = '', durationSec = 0, fileName 
     c.hashMatch = Boolean(local && c.cid && c.cid === local);
     let score = 0;
     if (c.hashMatch) score += 1000;
-    score += languageScore(c.languages, `${c.simpleName} ${c.name}`);
+    score += languageScore(c.languages, `${c.simpleName} ${c.name}`, targetLang);
     if (dur > 0 && c.durationSec > 0) {
       const diff = Math.abs(c.durationSec - dur);
       if (diff <= 2) score += 100;
@@ -121,7 +125,7 @@ class ThunderClient {
    * Try several name forms (raw filename stem, Chinese title, English title, title + year) and merge.
    * @returns {Promise<{candidates: object[], queries: string[]}>}
    */
-  async search({ queries = [], localCid = '', durationSec = 0, maxQueries = 5, fileName = '' } = {}) {
+  async search({ queries = [], localCid = '', durationSec = 0, maxQueries = 5, fileName = '', targetLang = 'zh-CN' } = {}) {
     const tried = [];
     const merged = new Map();
     const qs = [];
@@ -148,8 +152,18 @@ class ThunderClient {
       }
       if (this.minDelayMs > 0 && tried.length < maxQueries) await sleep(this.minDelayMs);
     }
-    const candidates = rankThunderCandidates(Array.from(merged.values()), { localCid, durationSec, fileName });
+    const candidates = rankThunderCandidates(Array.from(merged.values()), { localCid, durationSec, fileName, targetLang });
     return { candidates, queries: tried };
+  }
+
+  async testConnection() {
+    const t0 = Date.now();
+    try {
+      const items = await this.searchRaw('Inception');
+      return { ok: true, latencyMs: Date.now() - t0, sample: `${items.length} candidates` };
+    } catch (e) {
+      return { ok: false, latencyMs: Date.now() - t0, error: e.message };
+    }
   }
 }
 

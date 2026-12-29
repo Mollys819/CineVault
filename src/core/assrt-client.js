@@ -5,6 +5,7 @@
 const path = require('node:path');
 const { HttpClient } = require('./http-client');
 const { sha1Hex, clamp } = require('./util');
+const { scoreLanguageForTarget } = require('./subtitle-lang');
 
 const API_BASE = 'https://api.assrt.net/v1';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -79,7 +80,7 @@ class AssrtClient {
     return subs;
   }
 
-  async search({ queries = [], localCid = '', durationSec = 0 } = {}) {
+  async search({ queries = [], localCid = '', durationSec = 0, targetLang = 'zh-CN' } = {}) {
     const tried = [];
     const out = [];
     const seen = new Set();
@@ -99,6 +100,7 @@ class AssrtClient {
         if (seen.has(key)) continue;
         if (ext && !SUPPORTED_EXTS.has(ext) && !/\.(zip|rar|7z)$/i.test(filename)) continue;
         seen.add(key);
+        const langScore = scoreLanguageForTarget(languageText === '未标注语言' ? [] : languageText.split('/'), filename, targetLang);
         out.push({
           key,
           provider: 'assrt',
@@ -113,7 +115,7 @@ class AssrtClient {
           languages: languageText === '未标注语言' ? [] : languageText.split('/'),
           languageText,
           hashMatch: false,
-          score: /简体|chs/i.test(languageText) ? 60 : (/中文|繁体|cht/i.test(languageText) ? 40 : 10),
+          score: langScore,
           source: 'assrt',
           query: v,
         });
@@ -122,6 +124,17 @@ class AssrtClient {
     }
     out.sort((a, b) => b.score - a.score);
     return { candidates: out, queries: tried };
+  }
+
+  async testConnection() {
+    if (!this.token) return { ok: false, error: '未配置 ASSRT Token' };
+    const t0 = Date.now();
+    try {
+      const subs = await this.searchRaw('Inception');
+      return { ok: true, latencyMs: Date.now() - t0, sample: `${subs.length} subs` };
+    } catch (e) {
+      return { ok: false, latencyMs: Date.now() - t0, error: e.message };
+    }
   }
 
   /** Resolve a playable direct subtitle URL for a chosen ASSRT candidate. */
@@ -148,12 +161,19 @@ class AssrtClient {
     }).sort((a, b) => b.score - a.score);
     const direct = scored.find((f) => f.url && /^https?:\/\//i.test(f.url) && SUPPORTED_EXTS.has(f.ext));
     if (direct) return { url: direct.url, ext: direct.ext, filename: direct.name || candidate.name };
-    // Sometimes the API exposes a single signed archive URL only.
+    // Sometimes the API exposes a single signed direct or .zip archive URL only.
     const anyUrl = sub.url || candidate.url || (files[0] && files[0].url) || '';
-    if (anyUrl && SUPPORTED_EXTS.has(extFromName(anyUrl.split('?')[0]) || candidate.ext)) {
-      return { url: anyUrl, ext: extFromName(anyUrl.split('?')[0]) || candidate.ext, filename: candidate.name };
+    const cleanUrl = anyUrl ? anyUrl.split('?')[0] : '';
+    const urlExt = extFromName(cleanUrl);
+    if (anyUrl && /^https?:\/\//i.test(anyUrl) && SUPPORTED_EXTS.has(urlExt || candidate.ext) && !/\.(zip|rar|7z)$/i.test(cleanUrl)) {
+      return { url: anyUrl, ext: urlExt || candidate.ext, filename: candidate.name };
     }
-    throw new Error('ASSRT 返回的是压缩包或未提供可直接下载的单文件字幕；请在 ASSRT 网页手动下载，或改用迅雷字幕源');
+    const zipCandidate = files.find((f) => f.url && /^https?:\/\//i.test(f.url) && /\.zip(\?|$)/i.test(f.url))
+      || (anyUrl && /^https?:\/\//i.test(anyUrl) && /\.zip(\?|$)/i.test(anyUrl) ? { url: anyUrl, name: candidate.name } : null);
+    if (zipCandidate) {
+      return { url: zipCandidate.url, ext: 'zip', isArchive: true, filename: zipCandidate.name || candidate.name };
+    }
+    throw new Error('ASSRT 返回的是非 ZIP 压缩包（如 RAR/7z）或未提供可下载地址；请在 ASSRT 网页手动下载，或改用其他字幕源');
   }
 }
 

@@ -27,43 +27,43 @@
           <polygon points="27.5,22.5 27.5,41.5 44.5,32" fill="url(#cvAmber)"/>
         </svg>
         <div class="brand-text">
-          <div class="brand-title">影库管家</div>
+          <div class="brand-title" data-i18n="brandTitle">影库管家</div>
           <div class="brand-sub">CINEVAULT</div>
         </div>
       </div>
 
       <nav class="nav">
         <button class="nav-item active" data-view="library" id="nav-library">
-          <span class="nav-ico">▦</span><span>海报墙</span><span class="nav-count" id="nav-count">0</span>
+          <span class="nav-ico">▦</span><span data-i18n="navLibrary">海报墙</span><span class="nav-count" id="nav-count">0</span>
         </button>
         <button class="nav-item" data-view="settings" id="nav-settings">
-          <span class="nav-ico">⚙</span><span>设置与数据源</span><span class="nav-update-badge hidden" id="nav-update-badge" title="点击前往软件更新"></span>
+          <span class="nav-ico">⚙</span><span data-i18n="navSettings">设置与数据源</span><span class="nav-update-badge hidden" id="nav-update-badge" data-i18n-title="navUpdateTitle" title="点击前往软件更新"></span>
         </button>
         <button class="nav-item" data-view="ai" id="nav-ai">
-          <span class="nav-ico">🤖</span><span>AI 智能助手</span><span class="nav-count" id="ai-nav-badge">关</span>
+          <span class="nav-ico">🤖</span><span data-i18n="navAi">AI 智能助手</span><span class="nav-count" id="ai-nav-badge">关</span>
         </button>
       </nav>
 
-      <section class="side-stats" id="side-stats" aria-label="影片库概览"></section>
+      <section class="side-stats" id="side-stats" data-i18n-aria-label="sideStatsAria" aria-label="影片库概览"></section>
 
       <section class="side-actions">
-        <button class="btn btn-primary btn-block" id="btn-pipeline" title="多级扫盘 → 刮削海报 → 先批量配字幕，再按所选模式执行对轴或时长比对">⟳ 一键扫描并匹配海报字幕</button>
+        <button class="btn btn-primary btn-block" id="btn-pipeline" data-i18n="btnPipeline" data-i18n-title="btnPipelineTitle" title="多级扫盘 → 刮削海报 → 先批量配字幕，再按所选模式执行对轴或时长比对">⟳ 一键扫描并匹配海报字幕</button>
         <div class="align-mode-box">
-          <label class="align-mode-label" for="pipeline-mode-select">字幕处理模式</label>
-          <select id="pipeline-mode-select" class="select align-mode-select" aria-label="字幕处理模式" title="切换一键流程与批量字幕的处理模式：标准模式先配齐字幕再做三段 Fast-Seek 快速对轴；极速模式仅配字幕并比对时长">
-            <option value="standard">标准：配字幕 + 三段快速对轴</option>
-            <option value="subtitle-only">极速：仅自动配字幕（比对时长）</option>
+          <label class="align-mode-label" for="pipeline-mode-select" data-i18n="alignModeLabel">字幕处理模式</label>
+          <select id="pipeline-mode-select" class="select align-mode-select" data-i18n-aria-label="alignModeLabel" aria-label="字幕处理模式" data-i18n-title="alignModeSelectTitle" title="切换一键流程与批量字幕的处理模式：标准模式先配齐字幕再做三段 Fast-Seek 快速对轴；极速模式仅配字幕并比对时长">
+            <option value="standard" data-i18n="alignModeStandard">标准：配字幕 + 三段快速对轴</option>
+            <option value="subtitle-only" data-i18n="alignModeFast">极速：仅自动配字幕（比对时长）</option>
           </select>
         </div>
-        <button class="btn btn-ghost btn-block" id="btn-scan" title="只扫描目录（智能优先「电影」文件夹），不自动刮削与配字幕">⟳ 仅扫描影片库</button>
-        <button class="btn btn-ghost btn-block" id="btn-scrape">✦ 补全海报资料</button>
-        <button class="btn btn-ghost btn-block" id="btn-align-all">◎ 一键校准全部字幕</button>
-        <button class="btn btn-danger btn-block btn-small" id="btn-clear-library" title="仅清空软件内的影片索引与缓存海报，绝不会删除硬盘里的任何电影或字幕文件">🗑 一键清空片库</button>
+        <button class="btn btn-ghost btn-block" id="btn-scan" data-i18n="btnScan" data-i18n-title="btnScanTitle" title="只扫描目录（智能优先「电影」文件夹），不自动刮削与配字幕">⟳ 仅扫描影片库</button>
+        <button class="btn btn-ghost btn-block" id="btn-scrape" data-i18n="btnScrape">✦ 补全海报资料</button>
+        <button class="btn btn-ghost btn-block" id="btn-align-all" data-i18n="btnAlignAll">◎ 一键校准全部字幕</button>
+        <button class="btn btn-danger btn-block btn-small" id="btn-clear-library" data-i18n="btnClear" data-i18n-title="btnClearTitle" title="仅清空软件内的影片索引与缓存海报，绝不会删除硬盘里的任何电影或字幕文件">🗑 一键清空片库</button>
       </section>
 
       <div class="side-foot">
-        <div>本地缓存 · 免代理刮削</div>
-        <div id="version-label">CineVault</div>
+        <div data-i18n="sideFootSub">本地缓存 · 多源可插拔</div>
+        <button type="button" class="version-btn" id="version-label" data-open-whats-new="1" data-i18n-title="whatsNewBtnTitle" title="查看更新内容说明">CineVault</button>
       </div>
     </aside>
 
@@ -71,16 +71,16 @@
       <header class="topbar">
         <div class="search-box">
           <span class="search-ico">⌕</span>
-          <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="搜索中英文片名、原名、文件名、类型、演员…" aria-label="搜索影片">
-          <button id="search-clear" class="search-clear hidden" title="清空搜索" aria-label="清空搜索">✕</button>
-          <button id="btn-ai-search" class="ai-search-btn" title="AI 自然语言找片：例如「找几部轻松治愈的日本高分电影」">✦ AI 语义搜片</button>
+          <input id="search-input" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="searchPlaceholder" placeholder="搜索中英文片名、原名、文件名、类型、演员…" data-i18n-aria-label="searchAria" aria-label="搜索影片">
+          <button id="search-clear" class="search-clear hidden" data-i18n-title="searchClearTitle" title="清空搜索" data-i18n-aria-label="searchClearTitle" aria-label="清空搜索">✕</button>
+          <button id="btn-ai-search" class="ai-search-btn" data-i18n="btnAiSearch" data-i18n-title="btnAiSearchTitle" title="AI 自然语言找片：例如「找几部轻松治愈的日本高分电影」">✦ AI 语义搜片</button>
         </div>
         <div class="top-actions">
-          <button class="btn btn-small btn-primary" id="btn-top-pipeline" title="多级扫盘 → 刮削海报 → 配字幕与对轴">⟳ 一键扫描并匹配海报字幕</button>
-          <button class="btn btn-small btn-ghost" id="btn-top-scan" title="只扫描新增或变化的文件，智能优先「电影」文件夹">⟳ 仅扫描</button>
-          <button class="btn btn-small btn-ghost" id="btn-top-scrape" title="为还没有资料的影片抓取海报与简介（开启 AI 时自动汉化英文资料）">✦ 补全海报资料</button>
-          <button class="btn btn-small btn-accent" id="btn-top-align" title="已有字幕逐部检查，缺字幕自动搜索下载并校准">◎ 一键校准字幕</button>
-          <button class="btn btn-small btn-danger" id="btn-top-clear" title="仅清空软件内的影片索引与缓存海报，绝不会删除硬盘里的任何电影或字幕文件">🗑 清空片库</button>
+          <button class="btn btn-small btn-primary" id="btn-top-pipeline" data-i18n="btnPipeline" data-i18n-title="btnTopPipelineTitle" title="多级扫盘 → 刮削海报 → 配字幕与对轴">⟳ 一键扫描并匹配海报字幕</button>
+          <button class="btn btn-small btn-ghost" id="btn-top-scan" data-i18n="btnScanTop" data-i18n-title="btnTopScanTitle" title="只扫描新增或变化的文件，智能优先「电影」文件夹">⟳ 仅扫描</button>
+          <button class="btn btn-small btn-ghost" id="btn-top-scrape" data-i18n="btnScrape" data-i18n-title="btnTopScrapeTitle" title="为还没有资料的影片抓取海报与简介（开启 AI 时自动汉化英文资料）">✦ 补全海报资料</button>
+          <button class="btn btn-small btn-accent" id="btn-top-align" data-i18n="btnAlignTop" data-i18n-title="btnTopAlignTitle" title="已有字幕逐部检查，缺字幕自动搜索下载并校准">◎ 一键校准字幕</button>
+          <button class="btn btn-small btn-danger" id="btn-top-clear" data-i18n="btnClearTop" data-i18n-title="btnClearTitle" title="仅清空软件内的影片索引与缓存海报，绝不会删除硬盘里的任何电影或字幕文件">🗑 清空片库</button>
         </div>
       </header>
 
@@ -89,17 +89,18 @@
         <div class="stat-row" id="stat-row"></div>
 
         <div class="filter-row">
-          <div class="tabs" id="status-tabs" role="tablist" aria-label="按字幕状态筛选"></div>
+          <div class="tabs" id="status-tabs" role="tablist" data-i18n-aria-label="tabsAria" aria-label="按字幕状态筛选"></div>
           <div class="selects">
-            <select id="filter-genre" class="select" aria-label="类型筛选"><option value="">全部类型</option></select>
-            <select id="filter-year" class="select" aria-label="年份筛选"><option value="">全部年份</option></select>
-            <select id="filter-folder" class="select" aria-label="目录筛选"><option value="">全部目录</option></select>
-            <select id="sort-by" class="select" aria-label="排序方式">
-              <option value="added">最近加入</option>
-              <option value="title">片名 A → Z</option>
-              <option value="year">年份 新 → 旧</option>
-              <option value="rating">评分 高 → 低</option>
-              <option value="status">字幕异常优先</option>
+            <select id="filter-sublang" class="select" data-i18n-aria-label="filterSublangAria" aria-label="字幕语种与内置轨筛选"><option value="" data-i18n="allSubFilters">全部字幕/语种</option></select>
+            <select id="filter-genre" class="select" data-i18n-aria-label="filterGenreAria" aria-label="类型筛选"><option value="" data-i18n="allGenres">全部类型</option></select>
+            <select id="filter-year" class="select" data-i18n-aria-label="filterYearAria" aria-label="年份筛选"><option value="" data-i18n="allYears">全部年份</option></select>
+            <select id="filter-folder" class="select" data-i18n-aria-label="filterFolderAria" aria-label="目录筛选"><option value="" data-i18n="allFolders">全部目录</option></select>
+            <select id="sort-by" class="select" data-i18n-aria-label="sortByAria" aria-label="排序方式">
+              <option value="added" data-i18n="sortAdded">最近加入</option>
+              <option value="title" data-i18n="sortTitle">片名 A → Z</option>
+              <option value="year" data-i18n="sortYear">年份 新 → 旧</option>
+              <option value="rating" data-i18n="sortRating">评分 高 → 低</option>
+              <option value="status" data-i18n="sortStatus">字幕异常优先</option>
             </select>
           </div>
         </div>
@@ -111,16 +112,16 @@
 
       <section id="view-settings" class="view hidden">
         <div class="page-head">
-          <h1>设置与数据源</h1>
-          <p>所有资料与字幕都保存在本机，刮削与字幕检索走国内直连接口，不需要代理。</p>
+          <h1 data-i18n="settingsTitle">设置与数据源</h1>
+          <p data-i18n="settingsDesc">所有资料、字幕与 API Key 均只保存在本机。可自由切换界面/资料/字幕语言、国内或海外推荐数据源预设，并按优先级排序。</p>
         </div>
         <div id="settings-root" class="settings-grid"></div>
       </section>
 
       <section id="view-ai" class="view hidden">
         <div class="page-head">
-          <h1>🤖 AI 智能助手</h1>
-          <p>本地小模型（一键下载、闲置自动休眠）或云端 API（OpenAI 兼容）双模式，按你的电脑配置自动推荐；关闭 AI 时经典模式照常可用。</p>
+          <h1 data-i18n="aiTitle">🤖 AI 智能助手</h1>
+          <p data-i18n="aiDesc">本地小模型（一键下载、闲置自动休眠）或云端 API（OpenAI 兼容）双模式，按你的电脑配置自动推荐；关闭 AI 时经典模式照常可用。</p>
         </div>
         <div id="ai-panel" class="ai-panel"></div>
       </section>
@@ -130,6 +131,7 @@
     <div id="modal-root"></div>
     <div id="toast-root" class="toast-root" aria-live="polite"></div>
   </div>
+  <script src="./i18n.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

@@ -22,6 +22,7 @@ const suites = [
   'ai',
   'service',
   'updater',
+  'v12-features',
   ...(live ? ['live-network'] : []),
 ];
 

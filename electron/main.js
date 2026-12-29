@@ -151,7 +151,16 @@ async function handleCineVaultRequest(request) {
 
 function registerIpc() {
   handle('config:get', () => service.getConfig());
-  handle('config:update', (payload) => service.updateSettings(payload || {}));
+  handle('config:update', (payload) => {
+    const updated = service.updateSettings(payload || {});
+    if (payload && payload.uiLang !== undefined) {
+      buildAppMenu(resolveMenuLang(updated && updated.uiLang));
+    }
+    return updated;
+  });
+  handle('provider:test', (kind, providerId) => service.testProviderConnection(kind, providerId));
+  handle('releaseNotes:get', (lang) => service.getReleaseNotes(lang));
+  handle('whatsNew:state', (lang) => service.getWhatsNewState(lang));
   handle('folder:add', (dirPath, opts) => service.addFolder(dirPath, opts || {}));
   handle('folder:remove', (folderId) => service.removeFolder(folderId));
   handle('folder:setScanMode', (folderId, scanMode) => service.setFolderScanMode(folderId, scanMode));
@@ -174,13 +183,22 @@ function registerIpc() {
   handle('scrape:resume', () => service.scrapeResume());
   handle('rematch:search', (movieId, query) => service.rematchSearch(movieId, query));
   handle('rematch:apply', (movieId, candidate) => service.rematchApply(movieId, candidate));
-  handle('subtitle:search', (movieId) => service.searchSubtitles(movieId));
+  handle('subtitle:search', (movieId, opts) => service.searchSubtitles(movieId, opts || {}));
   handle('subtitle:apply', (movieId, candidateKey, opts) => service.subtitleApply(movieId, candidateKey, opts || {}));
   handle('subtitle:align', (movieId) => service.alignMovie(movieId));
   handle('subtitle:searchAndApplyTop', (movieId) => service.subtitleSearchAndApplyTop(movieId));
   handle('subtitle:manualShift', (movieId, deltaSec) => service.subtitleManualShift(movieId, deltaSec));
   handle('subtitle:restore', (movieId) => service.subtitleRestore(movieId));
   handle('subtitle:vtt', (movieId) => service.getVtt(movieId));
+  handle('subtitle:coverage', (movieId) => service.getSubtitleCoverage(movieId));
+  handle('subtitle:disableWrongExternals', (movieId) => service.disableWrongLangExternalSubtitles(movieId));
+  handle('subtitle:convertT2S', (movieId, opts) => service.convertSubtitleToSimplified(movieId, opts || {}));
+  handle('subtitle:extractEmbedded', (movieId, subIndex, opts) => service.extractEmbeddedSubtitleTrack(movieId, subIndex, opts || {}));
+  handle('subtitle:opaqueMask', (movieId, opts) => service.generateOpaqueMaskSubtitle(movieId, opts || {}));
+  handle('subtitle:remuxSafety', (movieId) => service.checkRemuxSafetyForMovie(movieId));
+  handle('subtitle:remux', (movieId, opts) => service.remuxMovieSubtitles(movieId, opts || {}));
+  handle('subtitle:remuxRestore', (movieId) => service.restoreOriginalMovieVideo(movieId));
+  handle('subtitle:aiTranslate', (movieId, opts) => service.aiTranslateSubtitle(movieId, opts || {}));
   handle('align:startAll', (opts) => service.alignAllStart(opts || {}));
   handle('align:pauseAll', () => service.alignAllPause());
   handle('align:resumeAll', () => service.alignAllResume());
@@ -236,35 +254,66 @@ function registerIpc() {
   }));
 }
 
-function buildMenu() {
+function resolveMenuLang(setting) {
+  const s = String(setting || 'auto').trim();
+  if (s === 'zh-CN' || s === 'zh-TW' || s === 'en') return s;
+  const loc = String((app && typeof app.getLocale === 'function' ? app.getLocale() : '') || 'zh-CN').toLowerCase();
+  if (loc.startsWith('zh-tw') || loc.startsWith('zh-hk') || loc.startsWith('zh-mo') || loc.includes('hant')) return 'zh-TW';
+  if (loc.startsWith('en')) return 'en';
+  return 'zh-CN';
+}
+
+const MENU_LABELS = {
+  'zh-CN': {
+    about: (n) => `关于 ${n}`, hide: '隐藏', hideOthers: '隐藏其他', unhide: '全部显示', quit: '退出影库管家',
+    edit: '编辑', undo: '撤销', redo: '重做', cut: '剪切', copy: '复制', paste: '粘贴', selectAll: '全选',
+    view: '视图', reload: '重新加载', devTools: '开发者工具', fullscreen: '切换全屏',
+    window: '窗口', minimize: '最小化', zoom: '缩放', close: '关闭窗口',
+  },
+  'zh-TW': {
+    about: (n) => `關於 ${n}`, hide: '隱藏', hideOthers: '隱藏其他', unhide: '全部顯示', quit: '結束影庫管家',
+    edit: '編輯', undo: '復原', redo: '重做', cut: '剪下', copy: '複製', paste: '貼上', selectAll: '全選',
+    view: '檢視', reload: '重新載入', devTools: '開發者工具', fullscreen: '切換全螢幕',
+    window: '視窗', minimize: '最小化', zoom: '縮放', close: '關閉視窗',
+  },
+  en: {
+    about: (n) => `About ${n}`, hide: 'Hide', hideOthers: 'Hide Others', unhide: 'Show All', quit: 'Quit CineVault',
+    edit: 'Edit', undo: 'Undo', redo: 'Redo', cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select All',
+    view: 'View', reload: 'Reload', devTools: 'Toggle Developer Tools', fullscreen: 'Toggle Full Screen',
+    window: 'Window', minimize: 'Minimize', zoom: 'Zoom', close: 'Close Window',
+  },
+};
+
+function buildAppMenu(lang = 'zh-CN') {
+  const L = MENU_LABELS[lang] || MENU_LABELS['zh-CN'];
   const template = [
     ...(isMac ? [{
       label: app.name,
       submenu: [
-        { role: 'about', label: `关于 ${app.name}` }, { type: 'separator' },
-        { role: 'hide', label: '隐藏' }, { role: 'hideOthers', label: '隐藏其他' }, { role: 'unhide', label: '全部显示' },
-        { type: 'separator' }, { role: 'quit', label: '退出影库管家' },
+        { role: 'about', label: L.about(app.name) }, { type: 'separator' },
+        { role: 'hide', label: L.hide }, { role: 'hideOthers', label: L.hideOthers }, { role: 'unhide', label: L.unhide },
+        { type: 'separator' }, { role: 'quit', label: L.quit },
       ],
     }] : []),
     {
-      label: '编辑',
+      label: L.edit,
       submenu: [
-        { role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' },
-        { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' },
-        { role: 'selectAll', label: '全选' },
+        { role: 'undo', label: L.undo }, { role: 'redo', label: L.redo }, { type: 'separator' },
+        { role: 'cut', label: L.cut }, { role: 'copy', label: L.copy }, { role: 'paste', label: L.paste },
+        { role: 'selectAll', label: L.selectAll },
       ],
     },
     {
-      label: '视图',
+      label: L.view,
       submenu: [
-        ...(app.isPackaged ? [] : [{ role: 'reload', label: '重新加载' }, { role: 'toggleDevTools', label: '开发者工具' }, { type: 'separator' }]),
-        { role: 'togglefullscreen', label: '切换全屏' },
+        ...(app.isPackaged ? [] : [{ role: 'reload', label: L.reload }, { role: 'toggleDevTools', label: L.devTools }, { type: 'separator' }]),
+        { role: 'togglefullscreen', label: L.fullscreen },
       ],
     },
     {
-      label: '窗口',
+      label: L.window,
       submenu: [
-        { role: 'minimize', label: '最小化' }, { role: 'zoom', label: '缩放' }, { role: 'close', label: '关闭窗口' },
+        { role: 'minimize', label: L.minimize }, { role: 'zoom', label: L.zoom }, { role: 'close', label: L.close },
       ],
     },
   ];
@@ -374,7 +423,7 @@ if (!gotLock) {
     });
     protocol.handle('cinevault', handleCineVaultRequest);
     registerIpc();
-    buildMenu();
+    buildAppMenu(resolveMenuLang(service && service.getConfig ? service.getConfig().uiLang : 'auto'));
     createWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

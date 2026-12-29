@@ -364,6 +364,110 @@ function toVtt(cues) {
   return parts.join('\n');
 }
 
+/** Serialize cues `[{ startMs, endMs, text }]` into clean UTF-8 SRT. */
+function serializeSrt(cues) {
+  const blocks = [];
+  let idx = 1;
+  for (const cue of cues || []) {
+    const startMs = Math.max(0, Math.round(Number(cue.startMs) || 0));
+    const endMs = Math.max(startMs, Math.round(Number(cue.endMs) || startMs));
+    const text = String(cue.text || '').replace(/\r\n/g, '\n').trim();
+    if (!text) continue;
+    blocks.push(`${idx}\n${formatSrtTime(startMs)} --> ${formatSrtTime(endMs)}\n${text}`);
+    idx += 1;
+  }
+  return `${blocks.join('\n\n')}\n`;
+}
+
+/**
+ * Generate a dual-layer full-width opaque black mask ASS subtitle designed to completely cover
+ * burned-in / hardcoded wrong-language subtitles with zero corner or edge leakage:
+ *  - Layer 0 (`MaskBar`): full-width vector drawing (`0..playResX`, bottom `maskHeightRatio`, default 21%)
+ *    with adjacent cue intervals separated by `<= mergeGapMs` merged and padded by `padMs` to avoid flicker.
+ *  - Layer 1 (`MaskText`): centered crisp white dialogue on top of the black mask band.
+ */
+function generateOpaqueMaskAss(cues, {
+  title = 'CineVault Opaque Mask Subtitle',
+  playResX = 1920,
+  playResY = 1080,
+  fontName = 'PingFang SC',
+  fontSize = 58,
+  marginV = 48,
+  maskHeightRatio = 0.21,
+  mergeGapMs = 250,
+  padMs = 80,
+} = {}) {
+  const resX = Math.max(320, Math.round(Number(playResX) || 1920));
+  const resY = Math.max(240, Math.round(Number(playResY) || 1080));
+  const ratio = Math.min(0.45, Math.max(0.12, Number(maskHeightRatio) || 0.21));
+  const yTop = Math.max(0, Math.min(resY - 1, Math.round(resY * (1 - ratio))));
+  const gapLimit = Math.max(0, Math.round(Number(mergeGapMs) || 0));
+  const pad = Math.max(0, Math.round(Number(padMs) || 0));
+
+  const header = [
+    '[Script Info]',
+    `Title: ${title}`,
+    'ScriptType: v4.00+',
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    `PlayResX: ${resX}`,
+    `PlayResY: ${resY}`,
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: MaskBar,${fontName},${fontSize},&H00000000,&H00000000,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1`,
+    `Style: MaskText,${fontName},${fontSize},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,48,48,${marginV},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+
+  const normalized = [];
+  for (const cue of cues || []) {
+    const startMs = Math.max(0, Math.round(Number(cue.startMs) || 0));
+    const endMs = Math.max(startMs, Math.round(Number(cue.endMs) || startMs));
+    const clean = stripMarkup(cue.text || '')
+      .replace(/\r?\n/g, '\\N')
+      .replace(/\{/g, '(')
+      .replace(/\}/g, ')');
+    if (!clean.trim()) continue;
+    normalized.push({ startMs, endMs, clean });
+  }
+  normalized.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  // Merge adjacent intervals within mergeGapMs, pad each edge by padMs (clamped >= 0), and coalesce any overlap
+  const merged = [];
+  for (const item of normalized) {
+    const prev = merged[merged.length - 1];
+    if (prev && item.startMs <= prev.endMs + gapLimit) {
+      if (item.endMs > prev.endMs) prev.endMs = item.endMs;
+    } else {
+      merged.push({ startMs: item.startMs, endMs: item.endMs });
+    }
+  }
+  const barIntervals = [];
+  for (const iv of merged) {
+    const pStart = Math.max(0, iv.startMs - pad);
+    const pEnd = Math.max(pStart, iv.endMs + pad);
+    const prev = barIntervals[barIntervals.length - 1];
+    if (prev && pStart <= prev.endMs) {
+      if (pEnd > prev.endMs) prev.endMs = pEnd;
+    } else {
+      barIntervals.push({ startMs: pStart, endMs: pEnd });
+    }
+  }
+
+  const lines = [...header];
+  const barDraw = `{\\an7\\pos(0,0)\\p1}m 0 ${yTop} l ${resX} ${yTop} l ${resX} ${resY} l 0 ${resY}{\\p0}`;
+  for (const iv of barIntervals) {
+    lines.push(`Dialogue: 0,${formatAssTime(iv.startMs)},${formatAssTime(iv.endMs)},MaskBar,,0,0,0,,${barDraw}`);
+  }
+  for (const item of normalized) {
+    lines.push(`Dialogue: 1,${formatAssTime(item.startMs)},${formatAssTime(item.endMs)},MaskText,,0,0,0,,${item.clean}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 function mediaEndMs(cues) {
   let end = 0;
   for (const c of cues) if (c.endMs > end) end = c.endMs;
@@ -407,6 +511,8 @@ module.exports = {
   rewriteSubtitle,
   stripMarkup,
   toVtt,
+  serializeSrt,
+  generateOpaqueMaskAss,
   mediaEndMs,
   buildSubtitleActivity,
   smoothBoxcar,

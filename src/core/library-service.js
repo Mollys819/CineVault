@@ -11,24 +11,70 @@ const { parseFilename, isVideoFile, isSampleOrTrailer, isNonMovieMediaName } = r
 const { DoubanClient, scoreDoubanCandidate } = require('./douban');
 const { ImdbClient, toImdbMeta } = require('./imdb');
 const { ThunderClient } = require('./thunder-subtitle');
-const { TmdbClient } = require('./tmdb');
+const { TmdbClient, normalizeTmdbLang } = require('./tmdb');
 const { AssrtClient } = require('./assrt-client');
+const { OmdbClient } = require('./omdb');
+const { TvmazeClient } = require('./tvmaze');
+const { OpenSubtitlesClient, computeOpenSubtitlesHash } = require('./opensubtitles');
+const { SubdlClient } = require('./subdl');
+const { SubSourceClient } = require('./subsource');
 const { computeCid } = require('./subtitle-hash');
 const {
-  detectAndDecode, parseSubtitle, rewriteSubtitle, toVtt, mediaEndMs,
+  detectAndDecode, parseSubtitle, rewriteSubtitle, toVtt, mediaEndMs, serializeSrt, generateOpaqueMaskAss,
 } = require('./subtitle-codec');
+const {
+  detectSubtitleFileLang, detectLangFromText, normalizeTargetLang, matchTargetLang,
+  subtitleFileLangTag, langLabel, iso639_2FromLang,
+} = require('./subtitle-lang');
+const { convertSubtitleTraditionalToSimplified } = require('./chinese-convert');
+const { isZipBuffer, pickBestSubtitleFromZip } = require('./zip-safe');
+const {
+  REGION_PRESETS, METADATA_PROVIDERS_CATALOG, SUBTITLE_PROVIDERS_CATALOG, COMPLIANCE_ATTRIBUTIONS,
+  normalizeProviderSettings, applyRegionPreset, ProviderCircuitBreaker,
+} = require('./provider-manager');
+const { getReleaseNotes, shouldShowWhatsNew } = require('./release-notes');
 const {
   extractAudioEnvelope, computeAlignmentFromEnvelope, alignCuesToVideo, FAST_SEEK_MIN_DURATION_SEC,
 } = require('./audio-align');
-const { probeMedia, launchPlayer } = require('./media');
+const {
+  SUB_PROBE_VERSION, probeMedia, launchPlayer, extractEmbeddedSubtitle,
+  checkRemuxSafety, backupVideoPathFor, remuxVideoSubtitles, restoreOriginalVideo,
+} = require('./media');
 const { HttpClient } = require('./http-client');
 const { AiService, normalizeAiConfig, publicAiConfig } = require('./ai-service');
 const { normalizeUpdateMirror } = require('./updater');
 
 const SUB_EXTS = ['srt', 'ass', 'ssa'];
+const ALL_LOCAL_SUB_EXTS = ['srt', 'ass', 'ssa', 'vtt'];
+const UI_LANGS = ['auto', 'zh-CN', 'zh-TW', 'en'];
+const META_LANGS = ['zh-CN', 'zh-TW', 'en', 'ja', 'auto'];
+const SUBTITLE_LANGS = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'any'];
 const DOWNLOAD_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const AUTO_ACCEPT_SCORE = 0.42;
 const AUTO_ACCEPT_TITLE_SIM = 0.40;
+
+function normUiLang(v) { return UI_LANGS.includes(v) ? v : 'auto'; }
+function normMetaLang(v) { return META_LANGS.includes(v) ? v : 'zh-CN'; }
+function normSubtitleLang(v) { return SUBTITLE_LANGS.includes(v) ? v : normalizeTargetLang(v || 'zh-CN'); }
+function isLangMatch(langCode, targetLang, opts = undefined) {
+  return Boolean(matchTargetLang(langCode, targetLang, opts).matches);
+}
+function isCircuitOutageError(err) {
+  if (!err) return false;
+  if (err.doubanBlocked || err.code === 'DOUBAN_BLOCKED') return true;
+  const status = Number(err.status || err.statusCode || (err.cause && (err.cause.status || err.cause.statusCode)) || 0);
+  if (status === 401 || status === 403 || status === 429 || status >= 500) return true;
+  const code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
+  if ([
+    'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH',
+    'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'ABORT_ERR',
+  ].includes(code) || err.name === 'AbortError') {
+    return true;
+  }
+  const msg = String(err.message || '');
+  return /DOUBAN_BLOCKED|HTTP\s*(?:401|403|429|5\d\d)|请求超时|连接超时|超时（|timeout|timed out|风控|限流|rate\s*limit|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i.test(msg);
+}
 
 // ---- multi-level smart scanning ----
 // Level 1: look for these (exact-name, case-insensitive) shallow directories; "电影" wins.
@@ -115,12 +161,28 @@ class LibraryService {
       folders: [],
       tmdbKey: '',
       assrtToken: '',
+      omdbKey: '',
+      openSubtitlesKey: '',
+      openSubtitlesUser: '',
+      openSubtitlesPass: '',
+      subdlKey: '',
+      subsourceKey: '',
       alignMode: 'standard',
       autoCheckUpdates: true,
       updateMirror: '',
+      uiLang: 'auto',
+      metaLang: 'zh-CN',
+      subtitleLang: 'zh-CN',
+      regionPreset: 'cn',
+      providers: normalizeProviderSettings({}, 'cn'),
+      opaqueMaskMode: false,
+      autoAiTranslateFallback: false,
+      lastSeenWhatsNewVersion: '',
+      alwaysShowWhatsNew: false,
       ai: normalizeAiConfig(null),
     };
     this.ai = null;
+    this.circuitBreaker = new ProviderCircuitBreaker();
     this.scanJob = null;
     this.scrapeJob = null;
     this.alignJob = null;
@@ -152,13 +214,29 @@ class LibraryService {
     if (cfg && typeof cfg === 'object') {
       let safeMirror = '';
       try { safeMirror = normalizeUpdateMirror(cfg.updateMirror); } catch (_) { safeMirror = ''; }
+      const regionPreset = ['cn', 'global', 'custom'].includes(cfg.regionPreset) ? cfg.regionPreset : 'cn';
       this.config = {
         folders: Array.isArray(cfg.folders) ? cfg.folders.filter((f) => f && f.path) : [],
         tmdbKey: typeof cfg.tmdbKey === 'string' ? cfg.tmdbKey : '',
         assrtToken: typeof cfg.assrtToken === 'string' ? cfg.assrtToken : '',
+        omdbKey: typeof cfg.omdbKey === 'string' ? cfg.omdbKey : '',
+        openSubtitlesKey: typeof cfg.openSubtitlesKey === 'string' ? cfg.openSubtitlesKey : '',
+        openSubtitlesUser: typeof cfg.openSubtitlesUser === 'string' ? cfg.openSubtitlesUser : '',
+        openSubtitlesPass: typeof cfg.openSubtitlesPass === 'string' ? cfg.openSubtitlesPass : '',
+        subdlKey: typeof cfg.subdlKey === 'string' ? cfg.subdlKey : '',
+        subsourceKey: typeof cfg.subsourceKey === 'string' ? cfg.subsourceKey : '',
         alignMode: normAlignMode(cfg.alignMode),
         autoCheckUpdates: cfg.autoCheckUpdates === undefined ? true : Boolean(cfg.autoCheckUpdates),
         updateMirror: safeMirror,
+        uiLang: normUiLang(cfg.uiLang),
+        metaLang: normMetaLang(cfg.metaLang),
+        subtitleLang: normSubtitleLang(cfg.subtitleLang),
+        regionPreset,
+        providers: normalizeProviderSettings(cfg.providers || {}, regionPreset),
+        opaqueMaskMode: Boolean(cfg.opaqueMaskMode),
+        autoAiTranslateFallback: Boolean(cfg.autoAiTranslateFallback),
+        lastSeenWhatsNewVersion: typeof cfg.lastSeenWhatsNewVersion === 'string' ? cfg.lastSeenWhatsNewVersion.trim() : '',
+        alwaysShowWhatsNew: Boolean(cfg.alwaysShowWhatsNew),
         ai: normalizeAiConfig(cfg.ai),
       };
     }
@@ -181,6 +259,15 @@ class LibraryService {
       fetchImpl: opts.fetchImpl || undefined,
     });
     this.imdb = opts.imdb || new ImdbClient({ fetchImpl: opts.fetchImpl || undefined });
+    this.omdb = opts.omdb || new OmdbClient({
+      apiKey: this.config.omdbKey,
+      timeoutMs: this.config.providers.timeoutMs,
+      fetchImpl: opts.fetchImpl || undefined,
+    });
+    this.tvmaze = opts.tvmaze || new TvmazeClient({
+      timeoutMs: this.config.providers.timeoutMs,
+      fetchImpl: opts.fetchImpl || undefined,
+    });
     this.ai = opts.aiService || new AiService({
       dataDir: this.dataDir,
       fetchImpl: opts.fetchImpl || undefined,
@@ -199,8 +286,30 @@ class LibraryService {
       platform: this.platform,
     });
     this.thunder = opts.thunder || new ThunderClient({ fetchImpl: opts.fetchImpl || undefined, minDelayMs: opts.thunderMinDelayMs ?? 120 });
-    this.tmdb = opts.tmdb || new TmdbClient({ apiKey: this.config.tmdbKey, fetchImpl: opts.fetchImpl || undefined });
+    this.tmdb = opts.tmdb || new TmdbClient({
+      apiKey: this.config.tmdbKey,
+      language: normalizeTmdbLang(this.config.metaLang),
+      timeoutMs: this.config.providers.timeoutMs,
+      fetchImpl: opts.fetchImpl || undefined,
+    });
     this.assrt = opts.assrt || new AssrtClient({ token: this.config.assrtToken, fetchImpl: opts.fetchImpl || undefined });
+    this.opensubtitles = opts.opensubtitles || new OpenSubtitlesClient({
+      apiKey: this.config.openSubtitlesKey,
+      username: this.config.openSubtitlesUser,
+      password: this.config.openSubtitlesPass,
+      timeoutMs: this.config.providers.timeoutMs,
+      fetchImpl: opts.fetchImpl || undefined,
+    });
+    this.subdl = opts.subdl || new SubdlClient({
+      apiKey: this.config.subdlKey,
+      timeoutMs: this.config.providers.timeoutMs,
+      fetchImpl: opts.fetchImpl || undefined,
+    });
+    this.subsource = opts.subsource || new SubSourceClient({
+      apiKey: this.config.subsourceKey,
+      timeoutMs: this.config.providers.timeoutMs,
+      fetchImpl: opts.fetchImpl || undefined,
+    });
     this._probe = opts.probeFn || ((ffmpeg, file) => probeMedia(ffmpeg, file));
     this._playerSpawn = opts.spawnImpl || undefined;
 
@@ -285,15 +394,40 @@ class LibraryService {
   }
 
   _publicConfig() {
-    let version = '1.0.0';
+    let version = '1.2.0';
     try { version = require('../../package.json').version; } catch (_) { /* ignore */ }
+    const sanitizeCatalog = (list) => list.map(({ id, name, requiresKey, regions, attribution }) => ({
+      id, name, requiresKey: Boolean(requiresKey), regions: regions || [], attribution: attribution || null,
+    }));
     return {
       folders: this.config.folders.map((f) => ({ id: f.id, path: f.path, name: f.name, addedAt: f.addedAt, scanMode: normScanMode(f.scanMode) })),
       tmdbKeySet: Boolean(this.config.tmdbKey),
       assrtTokenSet: Boolean(this.config.assrtToken),
+      omdbKeySet: Boolean(this.config.omdbKey),
+      openSubtitlesKeySet: Boolean(this.config.openSubtitlesKey),
+      openSubtitlesUserSet: Boolean(this.config.openSubtitlesUser),
+      openSubtitlesPassSet: Boolean(this.config.openSubtitlesPass),
+      subdlKeySet: Boolean(this.config.subdlKey),
+      subsourceKeySet: Boolean(this.config.subsourceKey),
       alignMode: normAlignMode(this.config.alignMode),
       autoCheckUpdates: this.config.autoCheckUpdates !== false,
       updateMirror: this.config.updateMirror || '',
+      uiLang: normUiLang(this.config.uiLang),
+      metaLang: normMetaLang(this.config.metaLang),
+      subtitleLang: normSubtitleLang(this.config.subtitleLang),
+      regionPreset: this.config.regionPreset || 'cn',
+      providers: normalizeProviderSettings(this.config.providers || {}, this.config.regionPreset || 'cn'),
+      providerCatalog: {
+        metadata: sanitizeCatalog(METADATA_PROVIDERS_CATALOG),
+        subtitle: sanitizeCatalog(SUBTITLE_PROVIDERS_CATALOG),
+        presets: REGION_PRESETS,
+        attributions: COMPLIANCE_ATTRIBUTIONS,
+      },
+      providerCircuit: this.circuitBreaker ? this.circuitBreaker.snapshot() : {},
+      opaqueMaskMode: Boolean(this.config.opaqueMaskMode),
+      autoAiTranslateFallback: Boolean(this.config.autoAiTranslateFallback),
+      lastSeenWhatsNewVersion: this.config.lastSeenWhatsNewVersion || '',
+      alwaysShowWhatsNew: Boolean(this.config.alwaysShowWhatsNew),
       imdbFallback: true,
       doubanBlockedUntil: this._doubanBlockedUntil(),
       ai: publicAiConfig(this.config.ai),
@@ -314,6 +448,28 @@ class LibraryService {
 
   getConfig() { return this._publicConfig(); }
 
+  getReleaseNotes(locale = null) {
+    const loc = locale || (this.config.uiLang && this.config.uiLang !== 'auto' ? this.config.uiLang : 'zh-CN');
+    return getReleaseNotes(loc);
+  }
+
+  getWhatsNewState(locale = null) {
+    const pub = this._publicConfig();
+    const notes = this.getReleaseNotes(locale);
+    const shouldShow = shouldShowWhatsNew({
+      currentVersion: pub.version,
+      lastSeenWhatsNewVersion: pub.lastSeenWhatsNewVersion,
+      alwaysShowWhatsNew: pub.alwaysShowWhatsNew,
+    });
+    return {
+      version: pub.version,
+      shouldShow,
+      lastSeenWhatsNewVersion: pub.lastSeenWhatsNewVersion,
+      alwaysShowWhatsNew: pub.alwaysShowWhatsNew,
+      notes,
+    };
+  }
+
   getJobsStatus() {
     const pick = (job, last) => (job ? this._publicJob(job) : (last ? { ...last } : { status: 'idle' }));
     return {
@@ -327,12 +483,35 @@ class LibraryService {
 
   updateSettings({
     tmdbKey, assrtToken, clearTmdbKey = false, clearAssrtToken = false,
+    omdbKey, clearOmdbKey = false,
+    openSubtitlesKey, clearOpenSubtitlesKey = false,
+    openSubtitlesUser, clearOpenSubtitlesUser = false,
+    openSubtitlesPass, clearOpenSubtitlesPass = false,
+    subdlKey, clearSubdlKey = false,
+    subsourceKey, clearSubsourceKey = false,
     alignMode = undefined, autoCheckUpdates = undefined, updateMirror = undefined,
+    uiLang = undefined, metaLang = undefined, subtitleLang = undefined,
+    regionPreset = undefined, providers = undefined,
+    opaqueMaskMode = undefined, autoAiTranslateFallback = undefined,
+    lastSeenWhatsNewVersion = undefined, alwaysShowWhatsNew = undefined,
   } = {}) {
     if (clearTmdbKey) this.config.tmdbKey = '';
     else if (typeof tmdbKey === 'string' && tmdbKey.trim()) this.config.tmdbKey = tmdbKey.trim();
     if (clearAssrtToken) this.config.assrtToken = '';
     else if (typeof assrtToken === 'string' && assrtToken.trim()) this.config.assrtToken = assrtToken.trim();
+    if (clearOmdbKey) this.config.omdbKey = '';
+    else if (typeof omdbKey === 'string' && omdbKey.trim()) this.config.omdbKey = omdbKey.trim();
+    if (clearOpenSubtitlesKey) this.config.openSubtitlesKey = '';
+    else if (typeof openSubtitlesKey === 'string' && openSubtitlesKey.trim()) this.config.openSubtitlesKey = openSubtitlesKey.trim();
+    if (clearOpenSubtitlesUser) this.config.openSubtitlesUser = '';
+    else if (typeof openSubtitlesUser === 'string' && openSubtitlesUser.trim()) this.config.openSubtitlesUser = openSubtitlesUser.trim();
+    if (clearOpenSubtitlesPass) this.config.openSubtitlesPass = '';
+    else if (typeof openSubtitlesPass === 'string' && openSubtitlesPass.trim()) this.config.openSubtitlesPass = openSubtitlesPass.trim();
+    if (clearSubdlKey) this.config.subdlKey = '';
+    else if (typeof subdlKey === 'string' && subdlKey.trim()) this.config.subdlKey = subdlKey.trim();
+    if (clearSubsourceKey) this.config.subsourceKey = '';
+    else if (typeof subsourceKey === 'string' && subsourceKey.trim()) this.config.subsourceKey = subsourceKey.trim();
+
     if (alignMode !== undefined && alignMode !== null && alignMode !== '') {
       this.config.alignMode = normAlignMode(alignMode);
     }
@@ -342,12 +521,141 @@ class LibraryService {
     if (updateMirror !== undefined && updateMirror !== null) {
       this.config.updateMirror = normalizeUpdateMirror(updateMirror);
     }
+    if (uiLang !== undefined && uiLang !== null && uiLang !== '') {
+      this.config.uiLang = normUiLang(uiLang);
+    }
+    if (metaLang !== undefined && metaLang !== null && metaLang !== '') {
+      this.config.metaLang = normMetaLang(metaLang);
+    }
+    const prevSubtitleLang = this.config.subtitleLang;
+    if (subtitleLang !== undefined && subtitleLang !== null && subtitleLang !== '') {
+      this.config.subtitleLang = normSubtitleLang(subtitleLang);
+    }
+    if (regionPreset !== undefined && regionPreset !== null && ['cn', 'global', 'custom'].includes(regionPreset)) {
+      this.config.regionPreset = regionPreset;
+      if ((regionPreset === 'cn' || regionPreset === 'global') && !providers) {
+        this.config.providers = applyRegionPreset(regionPreset, this.config.providers || {});
+      }
+    }
+    if (providers && typeof providers === 'object') {
+      const targetPreset = regionPreset && ['cn', 'global', 'custom'].includes(regionPreset)
+        ? regionPreset
+        : (providers.regionPreset && ['cn', 'global', 'custom'].includes(providers.regionPreset) ? providers.regionPreset : 'custom');
+      this.config.regionPreset = targetPreset;
+      this.config.providers = normalizeProviderSettings({ ...(this.config.providers || {}), ...providers }, targetPreset);
+    }
+    if (opaqueMaskMode !== undefined && opaqueMaskMode !== null) {
+      this.config.opaqueMaskMode = Boolean(opaqueMaskMode);
+    }
+    if (autoAiTranslateFallback !== undefined && autoAiTranslateFallback !== null) {
+      this.config.autoAiTranslateFallback = Boolean(autoAiTranslateFallback);
+    }
+    if (typeof lastSeenWhatsNewVersion === 'string') {
+      this.config.lastSeenWhatsNewVersion = lastSeenWhatsNewVersion.trim();
+    }
+    if (alwaysShowWhatsNew !== undefined && alwaysShowWhatsNew !== null) {
+      this.config.alwaysShowWhatsNew = Boolean(alwaysShowWhatsNew);
+    }
+
     this._saveConfig();
-    if (this.tmdb) this.tmdb.apiKey = this.config.tmdbKey;
+    if (this.tmdb) {
+      this.tmdb.apiKey = this.config.tmdbKey;
+      this.tmdb.language = normalizeTmdbLang(this.config.metaLang);
+      this.tmdb.timeoutMs = this.config.providers.timeoutMs;
+    }
     if (this.assrt) this.assrt.token = this.config.assrtToken;
+    if (this.omdb) {
+      this.omdb.apiKey = this.config.omdbKey;
+      this.omdb.timeoutMs = this.config.providers.timeoutMs;
+    }
+    if (this.tvmaze) this.tvmaze.timeoutMs = this.config.providers.timeoutMs;
+    if (this.opensubtitles) {
+      this.opensubtitles.apiKey = this.config.openSubtitlesKey;
+      this.opensubtitles.username = this.config.openSubtitlesUser;
+      this.opensubtitles.password = this.config.openSubtitlesPass;
+      this.opensubtitles.jwtToken = '';
+      this.opensubtitles.timeoutMs = this.config.providers.timeoutMs;
+    }
+    if (this.subdl) {
+      this.subdl.apiKey = this.config.subdlKey;
+      this.subdl.timeoutMs = this.config.providers.timeoutMs;
+    }
+    if (this.subsource) {
+      this.subsource.apiKey = this.config.subsourceKey;
+      this.subsource.timeoutMs = this.config.providers.timeoutMs;
+    }
+    if (prevSubtitleLang !== this.config.subtitleLang) {
+      let moviesChanged = false;
+      for (const m of this.listMovies()) {
+        if (!m || !m.sub) continue;
+        const sub = m.sub;
+        const newMatch = sub.activeLang ? isLangMatch(sub.activeLang, this.config.subtitleLang) : false;
+        if (sub.langMatchesTarget !== newMatch) {
+          sub.langMatchesTarget = newMatch;
+          moviesChanged = true;
+        }
+        if ((!sub.activePath || !sub.langMatchesTarget) && m.path && fs.existsSync(m.path)) {
+          const detected = this._detectLocalSubtitles(m.path);
+          sub.externalSubtitles = detected;
+          const matchingExt = detected.find((e) => e && e.langCode && isLangMatch(e.langCode, this.config.subtitleLang));
+          if (matchingExt && matchingExt.path !== sub.activePath) {
+            sub.activePath = matchingExt.path;
+            sub.ext = matchingExt.ext || path.extname(matchingExt.path).slice(1).toLowerCase() || 'srt';
+            sub.activeLang = matchingExt.langCode;
+            sub.activeLangLabel = langLabel(matchingExt.langCode);
+            sub.langMatchesTarget = true;
+            sub.isOpaqueMask = Boolean(matchingExt.isOpaqueMask);
+            moviesChanged = true;
+          }
+        }
+      }
+      if (moviesChanged) {
+        this._saveLibrary();
+        this.emit('library:updated', { reason: 'subtitle-lang-changed' });
+      }
+    }
     const pub = this._publicConfig();
     this.emit('config:updated', pub);
     return pub;
+  }
+
+  async testProviderConnection(kind, providerId) {
+    const id = String(providerId || '').trim().toLowerCase();
+    const cbKey = `${kind === 'metadata' ? 'meta' : 'sub'}:${id}`;
+    const t0 = Date.now();
+    try {
+      let out = null;
+      if (kind === 'metadata') {
+        if (id === 'douban') {
+          const res = await this.douban.rematchSearch('Inception');
+          out = { ok: true, providerId: id, latencyMs: Date.now() - t0, sample: `${(res || []).length} results` };
+        } else if (id === 'imdb') {
+          const res = await this.imdb.searchCandidates({ englishTitle: 'Inception', cleanTitle: 'Inception', queries: ['Inception'], year: '2010' });
+          out = { ok: true, providerId: id, latencyMs: Date.now() - t0, sample: `${((res && res.candidates) || []).length} results` };
+        } else if (id === 'tmdb') {
+          out = { providerId: id, ...(await this.tmdb.testConnection()) };
+        } else if (id === 'omdb') {
+          out = { providerId: id, ...(await this.omdb.testConnection()) };
+        } else if (id === 'tvmaze') {
+          out = { providerId: id, ...(await this.tvmaze.testConnection()) };
+        }
+      } else if (kind === 'subtitle') {
+        if (id === 'thunder') out = { providerId: id, ...(await this.thunder.testConnection()) };
+        else if (id === 'assrt') out = { providerId: id, ...(await this.assrt.testConnection()) };
+        else if (id === 'opensubtitles') out = { providerId: id, ...(await this.opensubtitles.testConnection()) };
+        else if (id === 'subdl') out = { providerId: id, ...(await this.subdl.testConnection()) };
+        else if (id === 'subsource') out = { providerId: id, ...(await this.subsource.testConnection()) };
+      }
+      if (!out) {
+        return { ok: false, providerId: id, latencyMs: Date.now() - t0, error: `未知源：${kind}/${id}` };
+      }
+      if (out.ok && this.circuitBreaker) {
+        this.circuitBreaker.recordSuccess(cbKey);
+      }
+      return out;
+    } catch (err) {
+      return { ok: false, providerId: id, latencyMs: Date.now() - t0, error: err.message };
+    }
   }
 
   addFolder(dirPath, { scanMode = 'smart' } = {}) {
@@ -525,30 +833,64 @@ class LibraryService {
     };
   }
 
-  _detectLocalSubtitle(videoPath) {
+  _detectLocalSubtitles(videoPath, targetLang = null) {
+    const wantLang = normSubtitleLang(targetLang || this.config.subtitleLang || 'zh-CN');
     const dir = path.dirname(videoPath);
     const base = path.basename(videoPath, path.extname(videoPath));
     let entries;
-    try { entries = fs.readdirSync(dir); } catch (_) { return null; }
+    try { entries = fs.readdirSync(dir); } catch (_) { return []; }
     const esc = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`^${esc}\\.(?:([^.]+)\\.)?(srt|ass|ssa)$`, 'i');
+    // Match `<base>.<optional-tags>.(srt|ass|ssa|vtt)` while ignoring `.bak` / `.disabled`
+    const re = new RegExp(`^${esc}(?:\\.(.+))?\\.(srt|ass|ssa|vtt)$`, 'i');
     const cands = [];
     for (const name of entries) {
+      if (/\.(bak|disabled|orig\.bak)$/i.test(name)) continue;
       const m = name.match(re);
       if (!m) continue;
       if (name === path.basename(videoPath)) continue;
+      const fullPath = path.join(dir, name);
       const tag = String(m[1] || '').toLowerCase();
-      let prio = 2;
-      if (/^(zh|zho|chs|chi|sc|gb|zh-cn|zh-hans|简|简体|中字|中文)/.test(tag) || /简|中/.test(tag)) prio = 0;
-      else if (!tag) prio = 1;
-      cands.push({ path: path.join(dir, name), tag, ext: m[2].toLowerCase(), prio, name });
+      const ext = m[2].toLowerCase();
+      const detected = detectSubtitleFileLang(fullPath, tag);
+      const langCode = detected.langCode || 'und';
+      const matchesTarget = isLangMatch(langCode, wantLang);
+      const isDefaultTag = /(?:^|\.)default(?:\.|$)/i.test(tag);
+      let prio = 3;
+      if (matchesTarget && isDefaultTag) prio = 0;
+      else if (matchesTarget) prio = 1;
+      else if (!tag && langCode === 'und') prio = 2;
+      cands.push({
+        path: fullPath,
+        name,
+        tag,
+        ext,
+        langCode,
+        langLabel: langLabel(langCode),
+        langSource: detected.source,
+        matchesTarget,
+        isDefaultTag,
+        prio,
+      });
     }
     cands.sort((a, b) => a.prio - b.prio || a.name.localeCompare(b.name));
-    return cands[0] || null;
+    return cands;
   }
 
-  _newSubFromLocal(local, existingLogs = []) {
+  _detectLocalSubtitle(videoPath, targetLang = null) {
+    const all = this._detectLocalSubtitles(videoPath, targetLang);
+    return all[0] || null;
+  }
+
+  _newSubFromLocal(local, existingLogs = [], allExternals = []) {
     const now = nowIso();
+    const langCode = local.langCode || 'und';
+    const lLabel = local.langLabel || langLabel(langCode);
+    const targetLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const matchesTarget = isLangMatch(langCode, targetLang);
+    const langHint = langCode !== 'und' ? `（${lLabel}）` : '';
+    const summary = matchesTarget || langCode === 'und'
+      ? `⏳ 发现本地字幕${langHint}，等待检查对齐`
+      : `⚠️ 本地字幕为${lLabel}，非目标语言（${langLabel(targetLang)}）`;
     return {
       status: 'unchecked',
       activePath: local.path,
@@ -558,7 +900,11 @@ class LibraryService {
       candidateKey: null,
       candidateLabel: `本地字幕 ${local.name}`,
       candidateName: local.name,
-      languageText: '',
+      languageText: langCode !== 'und' ? lLabel : '',
+      activeLang: langCode,
+      activeLangLabel: lLabel,
+      langMatchesTarget: matchesTarget,
+      externalSubtitles: Array.isArray(allExternals) ? allExternals : [local],
       hashMatch: false,
       encoding: null,
       downloadedAt: null,
@@ -567,8 +913,43 @@ class LibraryService {
       manualOffsetSec: 0,
       candidates: [],
       searchInfo: null,
-      summary: '⏳ 发现本地字幕，等待检查对齐',
-      logs: [{ at: now, action: 'scan', message: `发现本地外挂字幕：${local.name}` }, ...existingLogs].slice(0, 40),
+      summary,
+      logs: [{ at: now, action: 'scan', message: `发现本地外挂字幕：${local.name}${langHint}` }, ...existingLogs].slice(0, 40),
+    };
+  }
+
+  _computeSubtitleCoverage(movie) {
+    const targetLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const streams = Array.isArray(movie && movie.subtitleStreams) ? movie.subtitleStreams : [];
+    const sub = (movie && movie.sub) || {};
+    const hasEmbeddedTargetLang = streams.some((s) => isLangMatch(s.langCode, targetLang));
+    const wrongLangEmbedded = streams.filter((s) => !isLangMatch(s.langCode, targetLang));
+    const hasWrongLangEmbedded = wrongLangEmbedded.length > 0;
+    const hasDefaultWrongLangEmbedded = wrongLangEmbedded.some((s) => s.isDefault);
+    const hasActiveSub = Boolean(sub.activePath && fs.existsSync(sub.activePath));
+    let activeLang = sub.activeLang || 'und';
+    if (hasActiveSub && (!activeLang || activeLang === 'und')) {
+      activeLang = detectSubtitleFileLang(sub.activePath).langCode || 'und';
+    }
+    const hasActiveTargetSub = hasActiveSub && (targetLang === 'any' || isLangMatch(activeLang, targetLang));
+    const allExternals = movie && movie.path ? this._detectLocalSubtitles(movie.path, targetLang) : [];
+    const wrongLangExternalSubs = allExternals.filter((e) => !isLangMatch(e.langCode, targetLang));
+    const hasOriginalVideoBackup = Boolean(movie && movie.path && fs.existsSync(backupVideoPathFor(movie.path)));
+    return {
+      targetLang,
+      targetLangLabel: langLabel(targetLang),
+      hasEmbeddedSub: streams.length > 0,
+      hasEmbeddedTargetLang,
+      hasWrongLangEmbedded,
+      hasDefaultWrongLangEmbedded,
+      wrongLangEmbeddedCount: wrongLangEmbedded.length,
+      hasActiveSub,
+      activeLang,
+      activeLangLabel: langLabel(activeLang),
+      hasActiveTargetSub,
+      externalSubtitles: allExternals,
+      wrongLangExternalSubs,
+      hasOriginalVideoBackup,
     };
   }
 
@@ -587,7 +968,10 @@ class LibraryService {
         if (gen !== this._gen) return;
         if (st.size < this.minSizeBytes || !isVideoFile(file.path)) { job.processed = job.index + 1; job.skipped += 1; continue; }
         const existing = Object.values(this.library.movies).find((m) => m.path === file.path);
-        if (existing && existing.size === st.size && existing.mtimeMs === Math.round(st.mtimeMs) && existing.folderId === file.folderId) {
+        const mtimeMs = Math.round(st.mtimeMs);
+        const fileUnchanged = Boolean(existing && existing.size === st.size && existing.mtimeMs === mtimeMs && existing.folderId === file.folderId);
+        const probeUpToDate = Boolean(existing && Number(existing.subProbeVersion || 0) >= SUB_PROBE_VERSION);
+        if (fileUnchanged && probeUpToDate) {
           job.skipped += 1;
           job.processed = job.index + 1;
           job.updatedAt = nowIso();
@@ -601,18 +985,35 @@ class LibraryService {
           mediaInfo = await this._probe(ffmpeg, file.path);
         } catch (err) { probeError = err.message; }
         if (gen !== this._gen) return;
-        const localSub = this._detectLocalSubtitle(file.path);
-        const mtimeMs = Math.round(st.mtimeMs);
+        const allExternals = this._detectLocalSubtitles(file.path);
+        const localSub = allExternals[0] || null;
+        const subtitleStreams = mediaInfo && Array.isArray(mediaInfo.subtitleStreams)
+          ? mediaInfo.subtitleStreams
+          : (existing && Array.isArray(existing.subtitleStreams) ? existing.subtitleStreams : []);
+        const subProbeVersion = mediaInfo ? (mediaInfo.subProbeVersion || SUB_PROBE_VERSION) : (existing ? (existing.subProbeVersion || 0) : 0);
+        const hasDolbyVision = Boolean(mediaInfo ? mediaInfo.hasDolbyVision : (existing && existing.hasDolbyVision));
         if (existing) {
           const titleChanged = existing.parsed?.cleanTitle !== parsed.cleanTitle || (existing.parsed?.year || null) !== (parsed.year || null);
           const oldSub = existing.sub || { status: 'none', logs: [] };
           let sub;
           if (oldSub.activePath && fs.existsSync(oldSub.activePath) && !titleChanged) {
-            sub = { ...oldSub, status: 'unchecked', summary: '影片文件有更新，字幕等待重新检查' };
+            const det = detectSubtitleFileLang(oldSub.activePath);
+            const activeLang = det.langCode || oldSub.activeLang || 'und';
+            sub = {
+              ...oldSub,
+              activeLang,
+              activeLangLabel: langLabel(activeLang),
+              langMatchesTarget: isLangMatch(activeLang, this.config.subtitleLang),
+              externalSubtitles: allExternals,
+              status: fileUnchanged ? oldSub.status : 'unchecked',
+              summary: fileUnchanged ? oldSub.summary : '影片文件有更新，字幕等待重新检查',
+            };
           } else if (localSub) {
-            sub = this._newSubFromLocal(localSub, titleChanged ? [] : (oldSub.logs || []));
+            sub = this._newSubFromLocal(localSub, titleChanged ? [] : (oldSub.logs || []), allExternals);
           } else {
-            sub = titleChanged ? { status: 'none', activePath: null, logs: [] } : { ...oldSub, status: 'none', activePath: null, summary: '⚪ 缺字幕' };
+            sub = titleChanged
+              ? { status: 'none', activePath: null, externalSubtitles: [], logs: [] }
+              : { ...oldSub, status: 'none', activePath: null, externalSubtitles: [], summary: '⚪ 缺字幕' };
           }
           Object.assign(existing, {
             folderId: file.folderId, size: st.size, mtimeMs, parsed,
@@ -621,6 +1022,11 @@ class LibraryService {
             height: mediaInfo ? mediaInfo.height : (existing.height || 0),
             videoCodec: mediaInfo ? mediaInfo.videoCodec : (existing.videoCodec || ''),
             audioCodec: mediaInfo ? mediaInfo.audioCodec : (existing.audioCodec || ''),
+            subtitleStreams,
+            embeddedSubCount: subtitleStreams.length,
+            hasEmbeddedSub: subtitleStreams.length > 0,
+            hasDolbyVision,
+            subProbeVersion,
             updatedAt: nowIso(), scanError: probeError || null,
             isLikelyCameraClip: Boolean(file.isLikelyCameraClip || isNonMovieMediaName(path.basename(file.path))),
             status: titleChanged ? 'scanned' : existing.status,
@@ -631,7 +1037,9 @@ class LibraryService {
           job.updated += 1;
         } else {
           const id = sha1Hex(file.path).slice(0, 16);
-          const sub = localSub ? this._newSubFromLocal(localSub) : { status: 'none', activePath: null, logs: [] };
+          const sub = localSub
+            ? this._newSubFromLocal(localSub, [], allExternals)
+            : { status: 'none', activePath: null, externalSubtitles: [], logs: [] };
           this.library.movies[id] = {
             id,
             path: file.path,
@@ -646,6 +1054,11 @@ class LibraryService {
             height: mediaInfo ? mediaInfo.height : 0,
             videoCodec: mediaInfo ? mediaInfo.videoCodec : '',
             audioCodec: mediaInfo ? mediaInfo.audioCodec : '',
+            subtitleStreams,
+            embeddedSubCount: subtitleStreams.length,
+            hasEmbeddedSub: subtitleStreams.length > 0,
+            hasDolbyVision,
+            subProbeVersion,
             addedAt: nowIso(),
             updatedAt: nowIso(),
             status: 'scanned',
@@ -825,8 +1238,8 @@ class LibraryService {
     // in-flight scrape that finishes downloading after the library was cleared must NOT write into covers/.
     if (gen !== null && gen !== this._gen) return null;
     const dest = path.join(this.coverDir, `${movieId}.jpg`);
-    const oldKey = oldMeta ? `${oldMeta.source || ''}:${oldMeta.doubanId || oldMeta.tmdbId || oldMeta.imdbId || ''}` : '';
-    const newKey = `${meta.source || ''}:${meta.doubanId || meta.tmdbId || meta.imdbId || ''}`;
+    const oldKey = oldMeta ? `${oldMeta.source || ''}:${oldMeta.doubanId || oldMeta.tmdbId || oldMeta.imdbId || oldMeta.tvmazeId || ''}` : '';
+    const newKey = `${meta.source || ''}:${meta.doubanId || meta.tmdbId || meta.imdbId || meta.tvmazeId || ''}`;
     const haveOld = fs.existsSync(dest) && fs.statSync(dest).size > 1000;
     if (oldMeta && oldMeta.posterUrl === meta.posterUrl && oldKey === newKey && haveOld) return `covers/${movieId}.jpg`;
     const tmp = path.join(this.coverDir, `.${movieId}.${Date.now()}.poster.tmp`);
@@ -835,6 +1248,8 @@ class LibraryService {
       if (meta.source === 'douban') await this.douban.downloadPoster(meta.posterUrl, tmp);
       else if (meta.source === 'tmdb') await this.tmdb.downloadPoster(meta.posterUrl, tmp);
       else if (meta.source === 'imdb') await this.imdb.downloadPoster(meta.posterUrl, tmp);
+      else if (meta.source === 'omdb' && this.omdb) await this.omdb.downloadPoster(meta.posterUrl, tmp);
+      else if (meta.source === 'tvmaze' && this.tvmaze) await this.tvmaze.downloadPoster(meta.posterUrl, tmp);
       else {
         // generic downloader
         const buf = await this.httpClient.request(meta.posterUrl, { headers: { 'User-Agent': DOWNLOAD_UA, Referer: 'https://movie.douban.com/' }, responseType: 'buffer', timeoutMs: 25000 });
@@ -866,81 +1281,131 @@ class LibraryService {
     let doubanBlockedUntil = 0;
     let doubanError = null;
     let imdbMissed = false;
-    try {
-      const res = await this.douban.searchCandidates(parsed, { extraQueries });
-      if (res && res.blocked) {
-        doubanBlocked = true;
-        doubanBlockedUntil = Number(res.blockedUntil) || Number(this.douban && this.douban.blockedUntil) || 0;
-        doubanError = res.blockMessage || '豆瓣接口触发风控/限流';
-        throw this._doubanBlockedErr(doubanError, doubanBlockedUntil);
-      }
-      const cands = (res && res.candidates) || [];
-      if (!cands.length) throw new Error('豆瓣未找到候选影片');
-      const best = cands[0];
-      if (best.score < AUTO_ACCEPT_SCORE || best.titleSim < AUTO_ACCEPT_TITLE_SIM) {
-        throw new Error(`豆瓣最佳候选匹配度过低（${best.title || '未知'}，${best.score}），请手动重新匹配`);
-      }
-      const detail = await this.douban.getDetail(best.id, { useCache: true });
-      meta = {
-        ...detail,
-        matchedBy: 'douban',
-        matchedQuery: best.query || res.queries[0] || parsed.primaryQuery,
-        confidence: best.score,
-        titleSim: best.titleSim,
-        matchedAt: nowIso(),
-      };
-    } catch (err) {
-      lastErr = err;
-      if (err && (err.doubanBlocked || err.code === 'DOUBAN_BLOCKED' || err.status === 403 || err.status === 429)) {
-        doubanBlocked = true;
-        doubanBlockedUntil = Number(err.blockedUntil) || doubanBlockedUntil || Number(this.douban && this.douban.blockedUntil) || 0;
-        doubanError = err.message;
-      }
-    }
-    if (doubanBlocked) {
-      this.doubanBlockedUntil = Math.max(this.doubanBlockedUntil || 0, doubanBlockedUntil);
-      this.emit('douban:blocked', {
-        blockedUntil: doubanBlockedUntil || this.doubanBlockedUntil,
-        message: doubanError,
-        movieId: movie.id,
-        fallback: 'imdb',
-      });
-    }
-    // Fallback chain when Douban is blocked / misses / scores too low:
-    //   1) TMDB (only when an API key is configured)
-    //   2) IMDb public suggestion API (no key, no proxy) when the filename carries a Latin title
-    if (!meta && this.tmdb && this.tmdb.configured) {
-      try {
-        const res = await this.tmdb.findMetadata(parsed, { extraQueries });
-        meta = { ...res.meta, matchedBy: 'tmdb', matchedQuery: res.query, confidence: res.confidence, titleSim: res.candidate.titleSim, matchedAt: nowIso() };
-      } catch (err) {
-        lastErr = new Error(`豆瓣：${lastErr ? lastErr.message : '失败'}；TMDB：${err.message}`);
-      }
-    }
-    if (!meta && this.imdb) {
-      try {
-        const res = await this.imdb.findMetadata(parsed, { extraQueries });
-        if (res && res.meta) {
-          const imdbMeta = toImdbMeta(res.candidate || {}, parsed);
+    const errors = [];
+
+    const provCfg = normalizeProviderSettings(this.config.providers || {}, this.config.regionPreset || 'cn');
+    const order = provCfg.metadataOrder;
+    const enabled = provCfg.metadataEnabled;
+
+    for (const pid of order) {
+      if (meta) break;
+      if (enabled[pid] === false) continue;
+      if (this.circuitBreaker && this.circuitBreaker.isOpen(`meta:${pid}`)) continue;
+
+      if (pid === 'douban' && this.douban) {
+        try {
+          const res = await this.douban.searchCandidates(parsed, { extraQueries });
+          if (res && res.blocked) {
+            doubanBlocked = true;
+            doubanBlockedUntil = Number(res.blockedUntil) || Number(this.douban && this.douban.blockedUntil) || 0;
+            doubanError = res.blockMessage || '豆瓣接口触发风控/限流';
+            throw this._doubanBlockedErr(doubanError, doubanBlockedUntil);
+          }
+          const cands = (res && res.candidates) || [];
+          if (!cands.length) throw new Error('豆瓣未找到候选影片');
+          const best = cands[0];
+          if (best.score < AUTO_ACCEPT_SCORE || best.titleSim < AUTO_ACCEPT_TITLE_SIM) {
+            throw new Error(`豆瓣最佳候选匹配度过低（${best.title || '未知'}，${best.score}），请手动重新匹配`);
+          }
+          const detail = await this.douban.getDetail(best.id, { useCache: true });
           meta = {
-            ...imdbMeta,
-            ...res.meta,
-            source: 'imdb',
-            matchedBy: 'imdb',
-            matchedQuery: res.query || res.candidate?.query || parsed.englishTitle || '',
-            confidence: res.confidence,
-            titleSim: res.candidate?.titleSim ?? 0.9,
+            ...detail,
+            matchedBy: 'douban',
+            matchedQuery: best.query || res.queries[0] || parsed.primaryQuery,
+            confidence: best.score,
+            titleSim: best.titleSim,
             matchedAt: nowIso(),
           };
-          if (doubanBlocked) meta.doubanBlocked = true;
-        } else {
-          imdbMissed = true;
+          if (this.circuitBreaker) this.circuitBreaker.recordSuccess('meta:douban');
+        } catch (err) {
+          if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('meta:douban', err);
+          lastErr = err;
+          errors.push(`豆瓣：${err.message}`);
+          if (err && (err.doubanBlocked || err.code === 'DOUBAN_BLOCKED' || err.status === 403 || err.status === 429)) {
+            doubanBlocked = true;
+            doubanBlockedUntil = Number(err.blockedUntil) || doubanBlockedUntil || Number(this.douban && this.douban.blockedUntil) || 0;
+            doubanError = err.message;
+          }
         }
-      } catch (err) {
-        lastErr = new Error(`${lastErr ? lastErr.message : '豆瓣未命中'}；IMDb：${err.message}`);
+        if (doubanBlocked) {
+          this.doubanBlockedUntil = Math.max(this.doubanBlockedUntil || 0, doubanBlockedUntil);
+          this.emit('douban:blocked', {
+            blockedUntil: doubanBlockedUntil || this.doubanBlockedUntil,
+            message: doubanError,
+            movieId: movie.id,
+            fallback: 'imdb',
+          });
+        }
+      } else if (pid === 'tmdb' && this.tmdb && this.tmdb.configured) {
+        try {
+          const res = await this.tmdb.findMetadata(parsed, { extraQueries });
+          meta = { ...res.meta, matchedBy: 'tmdb', matchedQuery: res.query, confidence: res.confidence, titleSim: res.candidate.titleSim, matchedAt: nowIso() };
+          if (this.circuitBreaker) this.circuitBreaker.recordSuccess('meta:tmdb');
+        } catch (err) {
+          if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('meta:tmdb', err);
+          errors.push(`TMDB：${err.message}`);
+          lastErr = new Error(errors.join('；'));
+        }
+      } else if (pid === 'imdb' && this.imdb) {
+        try {
+          const res = await this.imdb.findMetadata(parsed, { extraQueries });
+          if (res && res.meta) {
+            const imdbMeta = toImdbMeta(res.candidate || {}, parsed);
+            meta = {
+              ...imdbMeta,
+              ...res.meta,
+              source: 'imdb',
+              matchedBy: 'imdb',
+              matchedQuery: res.query || res.candidate?.query || parsed.englishTitle || '',
+              confidence: res.confidence,
+              titleSim: res.candidate?.titleSim ?? 0.9,
+              matchedAt: nowIso(),
+            };
+            if (doubanBlocked) meta.doubanBlocked = true;
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('meta:imdb');
+          } else {
+            imdbMissed = true;
+          }
+        } catch (err) {
+          if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('meta:imdb', err);
+          errors.push(`IMDb：${err.message}`);
+          lastErr = new Error(errors.join('；'));
+        }
+      } else if (pid === 'omdb' && this.omdb && this.omdb.configured) {
+        try {
+          const res = await this.omdb.findMetadata(parsed, { extraQueries });
+          if (res && res.meta) {
+            meta = { ...res.meta, matchedBy: 'omdb', matchedQuery: res.query, confidence: res.confidence, titleSim: res.candidate?.titleSim ?? 0.85, matchedAt: nowIso() };
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('meta:omdb');
+          }
+        } catch (err) {
+          if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('meta:omdb', err);
+          errors.push(`OMDb：${err.message}`);
+          lastErr = new Error(errors.join('；'));
+        }
+      } else if (pid === 'tvmaze' && this.tvmaze) {
+        // TVmaze works on Latin/show titles; skip pure-CJK-only filenames with no Latin title unless TVmaze is primary
+        const hasLatinTitle = /[A-Za-z]{2,}/.test(`${parsed.englishTitle || ''} ${parsed.cleanTitle || ''} ${(extraQueries || []).join(' ')}`);
+        if (hasLatinTitle) {
+          try {
+            const res = await this.tvmaze.findMetadata(parsed, { extraQueries });
+            if (res && res.meta) {
+              meta = { ...res.meta, matchedBy: 'tvmaze', matchedQuery: res.query, confidence: res.confidence, titleSim: res.candidate?.titleSim ?? 0.85, matchedAt: nowIso() };
+              if (this.circuitBreaker) this.circuitBreaker.recordSuccess('meta:tvmaze');
+            }
+          } catch (err) {
+            if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('meta:tvmaze', err);
+            // Only record TVmaze error if no other error was recorded yet, so Douban/IMDb error messages stay clean
+            if (!errors.length) {
+              errors.push(`TVmaze：${err.message}`);
+              lastErr = new Error(errors.join('；'));
+            }
+          }
+        }
       }
     }
-    // 3) AI filename guess (only when enabled): ask the local/cloud model for {title, originalTitle, year}, then retry Douban / IMDb.
+
+    // AI filename guess fallback (only when enabled): ask the local/cloud model for {title, originalTitle, year}, then retry Douban / IMDb / TMDB.
     if (!meta && this.ai && this.ai.isEnabled()) {
       try {
         const guess = await this.ai.guessFilename({ fileName: movie.filename, folderName: path.basename(path.dirname(movie.path || '')) });
@@ -990,8 +1455,9 @@ class LibraryService {
       }
       throw new Error(lastErr ? lastErr.message : '未找到匹配影片，请手动重新匹配');
     }
-    // English IMDb metadata → auto-translate to Chinese when AI is enabled (best-effort, never blocks scraping).
-    if (meta.source === 'imdb' || meta.matchedBy === 'imdb') meta = await this._aiTranslateMeta(meta);
+    // English IMDb/OMDb/TVmaze metadata → auto-translate to Chinese when metaLang is Chinese & AI is enabled.
+    const wantChineseMeta = !this.config.metaLang || this.config.metaLang === 'auto' || this.config.metaLang.startsWith('zh');
+    if (wantChineseMeta && ['imdb', 'omdb', 'tvmaze'].includes(meta.source || meta.matchedBy)) meta = await this._aiTranslateMeta(meta);
     // Poster is mandatory for a satisfying poster wall but is kept non-fatal so metadata is not lost.
     meta.posterFile = await this._fetchPoster(movie.id, meta, movie.meta || null, gen);
     if (!meta.posterFile) {
@@ -1024,7 +1490,7 @@ class LibraryService {
     const srcIntro = String(meta.intro || '');
     if (!latin(srcIntro) && !latin(srcTitle)) return meta;
     try {
-      const tr = await this.ai.translateMovieMeta({ title: srcTitle, originalTitle: meta.originalTitle || srcTitle, intro: srcIntro });
+      const tr = await this.ai.translateMovieMeta({ title: srcTitle, originalTitle: meta.originalTitle || srcTitle, intro: srcIntro, targetLang: this.config.metaLang });
       if (tr.intro) { meta.introOriginal = srcIntro; meta.intro = tr.intro; }
       if (tr.title) {
         meta.titleOriginal = meta.titleOriginal || srcTitle;
@@ -1047,7 +1513,7 @@ class LibraryService {
     if (!movie.meta) throw new Error('这部影片还没有可翻译的资料，请先刮削');
     const srcTitle = movie.meta.titleOriginal || movie.meta.title || '';
     const srcIntro = movie.meta.introOriginal || movie.meta.intro || '';
-    const tr = await this.ai.translateMovieMeta({ title: movie.meta.title || '', originalTitle: movie.meta.originalTitle || srcTitle, intro: srcIntro });
+    const tr = await this.ai.translateMovieMeta({ title: movie.meta.title || '', originalTitle: movie.meta.originalTitle || srcTitle, intro: srcIntro, targetLang: this.config.metaLang });
     if (tr.title) {
       movie.meta.titleOriginal = movie.meta.titleOriginal || movie.meta.title;
       movie.meta.title = tr.title;
@@ -1269,25 +1735,38 @@ class LibraryService {
     if (!q) return [];
     const errors = [];
     const out = [];
-    try {
-      const d = await this.douban.rematchSearch(q);
-      for (const c of d) out.push({ ...c, sourceLabel: '豆瓣' });
-    } catch (err) { errors.push(`豆瓣：${err.message}`); }
-    if (this.tmdb && this.tmdb.configured) {
-      try {
-        const t = await this.tmdb.search(q);
-        for (const c of t) out.push({ ...c, sourceLabel: 'TMDB' });
-      } catch (err) { errors.push(`TMDB：${err.message}`); }
-    }
-    // IMDb fallback candidates (Latin queries only) — useful while Douban is rate-limited.
-    if (this.imdb && /[A-Za-z]{2,}/.test(q)) {
-      try {
-        const parsedForImdb = { englishTitle: q, cleanTitle: q, queries: [q], year: movie.parsed?.year || null };
-        const ir = await this.imdb.searchCandidates(parsedForImdb, { extraQueries: [] });
-        for (const c of (ir && ir.candidates) || []) {
-          if (c.score >= AUTO_ACCEPT_SCORE) out.push({ ...c, source: 'imdb', sourceLabel: 'IMDb', rating: null, ratingCount: 0 });
-        }
-      } catch (err) { errors.push(`IMDb：${err.message}`); }
+    const provCfg = normalizeProviderSettings(this.config.providers || {}, this.config.regionPreset || 'cn');
+    for (const pid of provCfg.metadataOrder) {
+      if (provCfg.metadataEnabled[pid] === false) continue;
+      if (pid === 'douban' && this.douban) {
+        try {
+          const d = await this.douban.rematchSearch(q);
+          for (const c of d) out.push({ ...c, sourceLabel: '豆瓣' });
+        } catch (err) { errors.push(`豆瓣：${err.message}`); }
+      } else if (pid === 'tmdb' && this.tmdb && this.tmdb.configured) {
+        try {
+          const t = await this.tmdb.search(q);
+          for (const c of t) out.push({ ...c, sourceLabel: 'TMDB' });
+        } catch (err) { errors.push(`TMDB：${err.message}`); }
+      } else if (pid === 'omdb' && this.omdb && this.omdb.configured) {
+        try {
+          const o = await this.omdb.search(q);
+          for (const c of o) out.push({ ...c, source: 'omdb', sourceLabel: 'OMDb' });
+        } catch (err) { errors.push(`OMDb：${err.message}`); }
+      } else if (pid === 'imdb' && this.imdb && /[A-Za-z]{2,}/.test(q)) {
+        try {
+          const parsedForImdb = { englishTitle: q, cleanTitle: q, queries: [q], year: movie.parsed?.year || null };
+          const ir = await this.imdb.searchCandidates(parsedForImdb, { extraQueries: [] });
+          for (const c of (ir && ir.candidates) || []) {
+            if (c.score >= AUTO_ACCEPT_SCORE) out.push({ ...c, source: 'imdb', sourceLabel: 'IMDb', rating: null, ratingCount: 0 });
+          }
+        } catch (err) { errors.push(`IMDb：${err.message}`); }
+      } else if (pid === 'tvmaze' && this.tvmaze && /[A-Za-z]{2,}/.test(q)) {
+        try {
+          const tv = await this.tvmaze.search(q);
+          for (const c of tv) out.push({ ...c, source: 'tvmaze', sourceLabel: 'TVmaze' });
+        } catch (err) { /* best-effort TVmaze search */ }
+      }
     }
     if (!out.length && errors.length) throw new Error(errors.join('；'));
     const seen = new Set();
@@ -1313,6 +1792,13 @@ class LibraryService {
       if (!this.tmdb || !this.tmdb.configured) throw new Error('未配置 TMDB API Key');
       const detail = await this.tmdb.getDetail(String(candidate.id));
       meta = { ...detail, matchedBy: 'tmdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+    } else if (candidate.source === 'omdb') {
+      if (!this.omdb || !this.omdb.configured) throw new Error('未配置 OMDb API Key');
+      const detail = await this.omdb.getDetail(String(candidate.id));
+      meta = { ...detail, matchedBy: 'omdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+    } else if (candidate.source === 'tvmaze') {
+      const detail = await this.tvmaze.getDetail(String(candidate.id));
+      meta = { ...detail, matchedBy: 'tvmaze', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
     } else if (candidate.source === 'imdb') {
       const baseMeta = toImdbMeta(candidate, movie.parsed || {});
       meta = { ...baseMeta, matchedBy: 'imdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
@@ -1354,7 +1840,8 @@ class LibraryService {
     return list;
   }
 
-  async _searchSubtitleCandidates(movie, { extraQueries = [] } = {}) {
+  async _searchSubtitleCandidates(movie, { extraQueries = [], targetLang = null, allowForeignFallback = false } = {}) {
+    const wantLang = normSubtitleLang(targetLang || this.config.subtitleLang || 'zh-CN');
     let localCid = '';
     let cidError = null;
     try { localCid = await computeCid(movie.path); } catch (err) { cidError = err.message; }
@@ -1363,43 +1850,159 @@ class LibraryService {
       const v = String(q || '').trim();
       if (v && !queries.includes(v)) queries.push(v);
     }
+
+    const provCfg = normalizeProviderSettings(this.config.providers || {}, this.config.regionPreset || 'cn');
+    const order = provCfg.subtitleOrder;
+    const enabled = provCfg.subtitleEnabled;
     const errors = [];
-    let candidates = [];
+    const merged = [];
+    const seenKeys = new Set();
     let tried = [];
-    let providerUsed = 'none';
-    let attempted = 1;
-    try {
-      const res = await this.thunder.search({
-        queries,
-        localCid,
-        durationSec: movie.durationSec || 0,
-        maxQueries: 5,
-        fileName: movie.filename || path.basename(movie.path || ''),
-      });
-      candidates = res.candidates || [];
-      tried = res.queries || [];
-      if (candidates.length) providerUsed = 'thunder';
-    } catch (err) { errors.push(`迅雷字幕：${err.message}`); }
-    if (!candidates.length && this.assrt && this.assrt.configured) {
-      attempted += 1;
-      try {
-        const res = await this.assrt.search({ queries, localCid, durationSec: movie.durationSec || 0 });
-        candidates = res.candidates || [];
-        tried = Array.from(new Set([...tried, ...(res.queries || [])]));
-        if (candidates.length) providerUsed = 'assrt';
-      } catch (err) { errors.push(`ASSRT：${err.message}`); }
+    const providersUsed = [];
+    let attempted = 0;
+    let osHash = null;
+
+    const addCandidates = (list, provName) => {
+      let added = 0;
+      for (const c of list || []) {
+        if (!c || !c.key) continue;
+        if (seenKeys.has(c.key)) continue;
+        seenKeys.add(c.key);
+        merged.push({ ...c, provider: c.provider || provName });
+        added += 1;
+      }
+      if (added > 0 && !providersUsed.includes(provName)) providersUsed.push(provName);
+    };
+
+    const runSearchPass = async (passLang, markForeign = false) => {
+      for (const pid of order) {
+        if (enabled[pid] === false) continue;
+        if (this.circuitBreaker && this.circuitBreaker.isOpen(`sub:${pid}`)) continue;
+
+        if (pid === 'thunder' && this.thunder) {
+          attempted += 1;
+          try {
+            const res = await this.thunder.search({
+              queries,
+              localCid,
+              durationSec: movie.durationSec || 0,
+              maxQueries: 5,
+              fileName: movie.filename || path.basename(movie.path || ''),
+              targetLang: passLang,
+            });
+            const list = (res.candidates || []).map((c) => (markForeign ? { ...c, isForeignFallback: true } : c));
+            addCandidates(list, 'thunder');
+            tried = Array.from(new Set([...tried, ...(res.queries || [])]));
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('sub:thunder');
+            if (merged.length >= 12) break;
+          } catch (err) {
+            if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('sub:thunder', err);
+            errors.push(`迅雷字幕：${err.message}`);
+          }
+        } else if (pid === 'assrt' && this.assrt && this.assrt.configured) {
+          attempted += 1;
+          try {
+            const res = await this.assrt.search({ queries, localCid, durationSec: movie.durationSec || 0, targetLang: passLang });
+            const list = (res.candidates || []).map((c) => (markForeign ? { ...c, isForeignFallback: true } : c));
+            addCandidates(list, 'assrt');
+            tried = Array.from(new Set([...tried, ...(res.queries || [])]));
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('sub:assrt');
+            if (merged.length >= 12) break;
+          } catch (err) {
+            if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('sub:assrt', err);
+            errors.push(`ASSRT：${err.message}`);
+          }
+        } else if (pid === 'opensubtitles' && this.opensubtitles && this.opensubtitles.configured) {
+          attempted += 1;
+          try {
+            if (osHash === null && movie.path && fs.existsSync(movie.path)) {
+              try { osHash = (await computeOpenSubtitlesHash(movie.path)).hash; } catch (_) { osHash = ''; }
+            }
+            const res = await this.opensubtitles.search({
+              queries,
+              moviehash: osHash || '',
+              imdbId: movie.meta?.imdbId || '',
+              tmdbId: movie.meta?.tmdbId || '',
+              year: movie.meta?.year || movie.parsed?.year || '',
+              targetLang: passLang,
+            });
+            const list = (res.candidates || []).map((c) => (markForeign ? { ...c, isForeignFallback: true } : c));
+            addCandidates(list, 'opensubtitles');
+            tried = Array.from(new Set([...tried, ...(res.queries || [])]));
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('sub:opensubtitles');
+            if (merged.length >= 12) break;
+          } catch (err) {
+            if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('sub:opensubtitles', err);
+            errors.push(`OpenSubtitles：${err.message}`);
+          }
+        } else if (pid === 'subdl' && this.subdl && this.subdl.configured) {
+          attempted += 1;
+          try {
+            const res = await this.subdl.search({
+              queries,
+              imdbId: movie.meta?.imdbId || '',
+              tmdbId: movie.meta?.tmdbId || '',
+              year: movie.meta?.year || movie.parsed?.year || '',
+              targetLang: passLang,
+            });
+            const list = (res.candidates || []).map((c) => (markForeign ? { ...c, isForeignFallback: true } : c));
+            addCandidates(list, 'subdl');
+            tried = Array.from(new Set([...tried, ...(res.queries || [])]));
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('sub:subdl');
+            if (merged.length >= 12) break;
+          } catch (err) {
+            if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('sub:subdl', err);
+            errors.push(`Subdl：${err.message}`);
+          }
+        } else if (pid === 'subsource' && this.subsource && this.subsource.configured) {
+          attempted += 1;
+          try {
+            const res = await this.subsource.search({
+              queries,
+              imdbId: movie.meta?.imdbId || '',
+              year: movie.meta?.year || movie.parsed?.year || '',
+              targetLang: passLang,
+            });
+            const list = (res.candidates || []).map((c) => (markForeign ? { ...c, isForeignFallback: true } : c));
+            addCandidates(list, 'subsource');
+            tried = Array.from(new Set([...tried, ...(res.queries || [])]));
+            if (this.circuitBreaker) this.circuitBreaker.recordSuccess('sub:subsource');
+            if (merged.length >= 12) break;
+          } catch (err) {
+            if (this.circuitBreaker && isCircuitOutageError(err)) this.circuitBreaker.recordFailure('sub:subsource', err);
+            errors.push(`SubSource：${err.message}`);
+          }
+        }
+      }
+    };
+
+    await runSearchPass(wantLang, false);
+    if (!merged.length && allowForeignFallback && wantLang !== 'any') {
+      await runSearchPass('en', true);
     }
-    if (!candidates.length && errors.length >= attempted) throw new Error(errors.join('；'));
+
+    merged.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+    if (!merged.length && attempted > 0 && errors.length >= attempted) throw new Error(errors.join('；'));
     return {
-      candidates: candidates.slice(0, 60),
-      info: { searchedAt: nowIso(), localCid, cidError, queries: tried, provider: providerUsed, totalFound: candidates.length, errors },
+      candidates: merged.slice(0, 60),
+      info: {
+        searchedAt: nowIso(),
+        localCid,
+        cidError,
+        queries: tried,
+        provider: providersUsed[0] || 'none',
+        providersUsed,
+        targetLang: wantLang,
+        totalFound: merged.length,
+        errors,
+      },
     };
   }
 
-  async searchSubtitles(movieId, { extraQueries = [] } = {}) {
+  async searchSubtitles(movieId, { extraQueries = [], targetLang = null, allowForeignFallback = false } = {}) {
     const movie = this.getMovie(movieId);
     const sub = this._ensureSub(movie);
-    const res = await this._searchSubtitleCandidates(movie, { extraQueries });
+    const res = await this._searchSubtitleCandidates(movie, { extraQueries, targetLang, allowForeignFallback });
     sub.candidates = res.candidates;
     sub.searchInfo = res.info;
     movie.updatedAt = nowIso();
@@ -1421,11 +2024,18 @@ class LibraryService {
     return bak;
   }
 
-  async _writeManagedSubtitle(movie, ext, buffer, { backupExisting = true } = {}) {
+  async _writeManagedSubtitle(movie, ext, buffer, { backupExisting = true, targetLang = null, preferDefaultTag = null } = {}) {
     const safeExt = SUB_EXTS.includes(ext) ? ext : 'srt';
+    const wantLang = normSubtitleLang(targetLang || this.config.subtitleLang || 'zh-CN');
+    const langTag = subtitleFileLangTag(wantLang);
+    const streams = Array.isArray(movie && movie.subtitleStreams) ? movie.subtitleStreams : [];
+    const hasDefaultWrongEmbedded = streams.some((s) => s.isDefault && !isLangMatch(s.langCode, wantLang));
+    const useDefaultSuffix = preferDefaultTag === null ? hasDefaultWrongEmbedded : Boolean(preferDefaultTag);
+    const suffixPart = useDefaultSuffix ? `${langTag}.default` : langTag;
+
     const videoBase = path.basename(movie.path, path.extname(movie.path));
     const dir = path.dirname(movie.path);
-    const target = path.join(dir, `${videoBase}.zh.${safeExt}`);
+    const target = path.join(dir, `${videoBase}.${suffixPart}.${safeExt}`);
     let backupPath = null;
     let storage = 'video-dir';
     let finalPath = target;
@@ -1437,15 +2047,15 @@ class LibraryService {
       if (!fallbackable.includes(err.code)) throw new Error(`写入字幕失败：${err.message}`);
       const fbDir = path.join(this.subtitleFallbackDir, movie.id);
       await ensureDir(fbDir);
-      finalPath = path.join(fbDir, `${movie.id}.zh.${safeExt}`);
+      finalPath = path.join(fbDir, `${movie.id}.${suffixPart}.${safeExt}`);
       if (backupExisting && fs.existsSync(finalPath)) backupPath = this._backupFile(finalPath, '.bak');
       await atomicWriteFile(finalPath, buffer);
       storage = 'app-data';
     }
-    return { finalPath, backupPath, storage, ext: safeExt };
+    return { finalPath, backupPath, storage, ext: safeExt, usedDefaultTag: useDefaultSuffix };
   }
 
-  async subtitleApply(movieId, candidateKey, { alignAfter = true } = {}) {
+  async subtitleApply(movieId, candidateKey, { alignAfter = true, opaqueMask = null } = {}) {
     const gen = this._gen;
     const movie = this.getMovie(movieId);
     const sub = this._ensureSub(movie);
@@ -1457,34 +2067,74 @@ class LibraryService {
     let url = cand.url;
     let ext = cand.ext || 'srt';
     let filename = cand.name || '';
-    if (cand.provider === 'assrt') {
-      const resolved = await this.assrt.resolveCandidate(cand);
-      url = resolved.url;
-      ext = resolved.ext || ext;
-      filename = resolved.filename || filename;
+    let buf = null;
+
+    if (cand.provider === 'opensubtitles' && this.opensubtitles) {
+      const dl = await this.opensubtitles.download(cand);
+      buf = dl.buffer;
+      ext = dl.ext || ext;
+      filename = dl.filename || filename;
+    } else if (cand.provider === 'subdl' && this.subdl) {
+      const dl = await this.subdl.download(cand);
+      buf = dl.buffer;
+      ext = dl.ext || ext;
+      filename = dl.filename || filename;
+    } else if (cand.provider === 'subsource' && this.subsource) {
+      const dl = await this.subsource.download(cand);
+      buf = dl.buffer;
+      ext = dl.ext || ext;
+      filename = dl.filename || filename;
+    } else {
+      if (cand.provider === 'assrt') {
+        const resolved = await this.assrt.resolveCandidate(cand);
+        url = resolved.url;
+        ext = resolved.ext || ext;
+        filename = resolved.filename || filename;
+      }
+      if (!url) throw new Error('该候选字幕没有可用的下载地址');
+      buf = await this.httpClient.request(url, {
+        headers: { 'User-Agent': DOWNLOAD_UA, Accept: '*/*' }, responseType: 'buffer', timeoutMs: 30000,
+      });
     }
-    if (!url) throw new Error('该候选字幕没有可用的下载地址');
-    const buf = await this.httpClient.request(url, {
-      headers: { 'User-Agent': DOWNLOAD_UA, Accept: '*/*' }, responseType: 'buffer', timeoutMs: 30000,
-    });
+
     if (this._gen !== gen) throw new Error('片库已清空，字幕任务已取消');
+    if (!buf || buf.length < 40) throw new Error('字幕下载失败：文件为空或过小');
+    if (isZipBuffer(buf)) {
+      const picked = pickBestSubtitleFromZip(buf, { targetLang: this.config.subtitleLang });
+      if (!picked) throw new Error('压缩包内未找到可用字幕文件（.srt/.ass/.ssa/.vtt）');
+      buf = picked.buffer;
+      filename = picked.name || filename;
+      ext = picked.ext || ext;
+    }
     if (!buf || buf.length < 80) throw new Error('字幕下载失败：文件为空或过小');
     const head = buf.subarray(0, 200).toString('utf8').trim().toLowerCase();
     if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<?xml')) throw new Error('字幕下载失败：返回的是网页而不是字幕文件');
     const decoded = detectAndDecode(buf);
     if (!decoded.text || !decoded.text.trim()) throw new Error('字幕下载失败：内容为空');
-    const normalizedExt = SUB_EXTS.includes(ext) ? ext : (SUB_EXTS.includes((filename.match(/\.([a-z0-9]+)$/i) || [])[1] || '').toLowerCase() ? (filename.match(/\.([a-z0-9]+)$/i) || [])[1].toLowerCase() : 'srt');
+    let normalizedExt = SUB_EXTS.includes(ext) ? ext : (SUB_EXTS.includes((filename.match(/\.([a-z0-9]+)$/i) || [])[1] || '').toLowerCase() ? (filename.match(/\.([a-z0-9]+)$/i) || [])[1].toLowerCase() : 'srt');
     const parsed = parseSubtitle(decoded.text, normalizedExt);
     if (!parsed.cues.length) throw new Error('下载的字幕无法解析出有效对白，已放弃写入');
-    const utf8 = Buffer.from(decoded.text.replace(/^﻿/, ''), 'utf8');
-    const written = await this._writeManagedSubtitle(movie, normalizedExt, utf8, { backupExisting: true });
+
+    const useOpaqueMask = opaqueMask === null ? Boolean(this.config.opaqueMaskMode) : Boolean(opaqueMask);
+    let outText = decoded.text.replace(/^﻿/, '');
+    if (useOpaqueMask) {
+      outText = generateOpaqueMaskAss(parsed.cues, { title: movie.meta?.title || movie.parsed?.cleanTitle || movie.filename });
+      normalizedExt = 'ass';
+    }
+    const detectedLang = detectLangFromText(decoded.text);
+    const activeLang = detectedLang.langCode !== 'und' ? detectedLang.langCode : normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const utf8 = Buffer.from(outText, 'utf8');
+    const written = await this._writeManagedSubtitle(movie, normalizedExt, utf8, {
+      backupExisting: true,
+      targetLang: cand.isForeignFallback ? activeLang : this.config.subtitleLang,
+    });
 
     // Remove our previous managed file if the new candidate uses a different path (backed up first).
     const oldActive = sub.activePath;
     let oldBackup = null;
     if (oldActive && fs.existsSync(oldActive) && path.resolve(oldActive) !== path.resolve(written.finalPath)
         && sub.source && sub.source !== 'local' && path.dirname(path.resolve(oldActive)) === path.dirname(path.resolve(movie.path))
-        && /\.zh\.(srt|ass|ssa)$/i.test(oldActive)) {
+        && /\.(?:zh|zh-TW|en|ja|ko)(?:\.default)?\.(srt|ass|ssa)$/i.test(oldActive)) {
       try {
         oldBackup = this._backupFile(oldActive, '.bak');
         fs.unlinkSync(oldActive);
@@ -1493,13 +2143,15 @@ class LibraryService {
     const now = nowIso();
     const logs = [{
       at: now, action: 'apply',
-      message: `已下载字幕「${cand.label || cand.simpleName || filename}」：${decoded.encoding} → UTF-8，${parsed.cues.length} 条对白`,
+      message: `已下载字幕「${cand.label || cand.simpleName || filename}」：${decoded.encoding} → UTF-8，${parsed.cues.length} 条对白${useOpaqueMask ? '（已启用硬字幕全黑底遮罩）' : ''}`,
       provider: cand.provider || 'thunder', path: written.finalPath,
     }];
+    if (written.usedDefaultTag) logs.push({ at: now, action: 'apply', message: `检测到非目标语言的默认内置字幕轨，已使用优先命名 ${path.basename(written.finalPath)} 提升外挂权重` });
     if (written.backupPath) logs.push({ at: now, action: 'apply', message: `已备份原同名外挂字幕：${path.basename(written.backupPath)}` });
     if (oldBackup) logs.push({ at: now, action: 'apply', message: `上一条字幕已备份：${path.basename(oldBackup)}` });
     if (written.storage === 'app-data') logs.push({ at: now, action: 'apply', message: '视频所在磁盘不可写，字幕已改存到应用数据目录（播放时会显式加载）' });
     if (cand.hashMatch) logs.push({ at: now, action: 'apply', message: '本地 CID 与字幕 CID 精确匹配（同一文件）' });
+    const allExternals = this._detectLocalSubtitles(movie.path);
     const newSub = {
       status: 'unchecked',
       activePath: written.finalPath,
@@ -1510,7 +2162,13 @@ class LibraryService {
       candidateLabel: cand.label || cand.simpleName || filename,
       candidateName: filename,
       candidateDurationSec: cand.durationSec || 0,
-      languageText: cand.languageText || '',
+      languageText: cand.languageText || langLabel(activeLang),
+      activeLang,
+      activeLangLabel: langLabel(activeLang),
+      langMatchesTarget: isLangMatch(activeLang, this.config.subtitleLang),
+      isOpaqueMask: useOpaqueMask,
+      usedDefaultTag: Boolean(written.usedDefaultTag),
+      externalSubtitles: allExternals,
       hashMatch: Boolean(cand.hashMatch),
       downloadedEncoding: decoded.encoding,
       downloadedAt: now,
@@ -1787,15 +2445,39 @@ class LibraryService {
     return movie;
   }
 
+  _hasTargetActiveSubtitle(movie) {
+    if (!movie || !movie.sub || !movie.sub.activePath || !fs.existsSync(movie.sub.activePath)) return false;
+    const wantLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    if (wantLang === 'any') return true;
+    const activeLang = movie.sub.activeLang;
+    if (!activeLang || activeLang === 'und') return true;
+    return isLangMatch(activeLang, wantLang);
+  }
+
   async _searchAndApplyTop(movieId, { alignAfter = true } = {}) {
     const search = await this.searchSubtitles(movieId);
     const movie = this.getMovie(movieId);
     if (!search.candidates.length) {
+      // Optional Pillar 4 auto AI translate fallback when enabled and AI is configured
+      if (this.config.autoAiTranslateFallback && this.ai && this.ai.isEnabled()) {
+        try {
+          const textStream = (movie.subtitleStreams || []).find((s) => s.isText && !s.isBitmap);
+          if (textStream && this.ffmpegPath) {
+            await this.extractEmbeddedSubtitleTrack(movieId, textStream.subIndex, { convertToSimplified: false, applyAsActive: true });
+            return await this.aiTranslateSubtitle(movieId, { targetLang: this.config.subtitleLang, mode: 'target-only', alignAfter });
+          }
+          const foreign = await this.searchSubtitles(movieId, { allowForeignFallback: true });
+          if (foreign.candidates.length) {
+            await this.subtitleApply(movieId, foreign.candidates[0].key, { alignAfter: false });
+            return await this.aiTranslateSubtitle(movieId, { targetLang: this.config.subtitleLang, mode: 'target-only', alignAfter });
+          }
+        } catch (_) { /* fall through to normal none status */ }
+      }
       const sub = this._ensureSub(movie);
       const hasActive = Boolean(sub.activePath && fs.existsSync(sub.activePath));
       if (!hasActive) {
         sub.status = 'none';
-        sub.summary = '⚪ 缺字幕：未找到可用字幕，可到 SubHD 手动查找';
+        sub.summary = '⚪ 缺字幕：未找到目标语言字幕，可切换字幕源、用 AI 翻译外语字幕，或到 SubHD 手动查找';
         sub.candidates = [];
       }
       const now = nowIso();
@@ -1808,13 +2490,14 @@ class LibraryService {
     return this.subtitleApply(movieId, search.candidates[0].key, { alignAfter });
   }
 
-  /** Align current subtitle; if missing, search and apply the best candidate automatically. */
+  /** Align current subtitle; if missing or wrong language, search and apply the best target-language candidate automatically. */
   async alignMovie(movieId, { mode = 'standard' } = {}) {
     const alignMode = normAlignMode(mode);
     const movie = this.getMovie(movieId);
     const sub = this._ensureSub(movie);
+    const hasTargetActive = this._hasTargetActiveSubtitle(movie);
     if (alignMode === 'subtitle-only') {
-      if (sub.activePath && fs.existsSync(sub.activePath)) {
+      if (hasTargetActive) {
         if (sub.status === 'aligned' || sub.status === 'calibrated') return movie;
         return this._quickMatchSubtitle(movie);
       }
@@ -1824,7 +2507,7 @@ class LibraryService {
       }
       return updated;
     }
-    if (sub.activePath && fs.existsSync(sub.activePath)) return this._alignCurrentSubtitle(movie);
+    if (hasTargetActive) return this._alignCurrentSubtitle(movie);
     return this._searchAndApplyTop(movieId, { alignAfter: true });
   }
 
@@ -1914,7 +2597,7 @@ class LibraryService {
     const queue = explicit ? ids.filter((id) => this.library.movies[id]) : this.listMovies().map((m) => m.id);
     const missingCount = queue.filter((id) => {
       const m = this.library.movies[id];
-      return m && !isCameraClipMovie(m) && !(m.sub && m.sub.activePath && fs.existsSync(m.sub.activePath));
+      return m && !isCameraClipMovie(m) && !this._hasTargetActiveSubtitle(m);
     }).length;
     const job = {
       type: 'align',
@@ -1970,7 +2653,7 @@ class LibraryService {
           const id = job.queue[job.downloadIndex];
           const movie = this.library.movies[id];
           if (!movie || isCameraClipMovie(movie)) continue;
-          if (movie.sub && movie.sub.activePath && fs.existsSync(movie.sub.activePath)) continue;
+          if (this._hasTargetActiveSubtitle(movie)) continue;
           const title = movie.parsed?.cleanTitle || movie.parsed?.rawStem || movie.filename;
           job.current = `配字幕 · ${title}`;
           job.updatedAt = nowIso();
@@ -2262,7 +2945,10 @@ class LibraryService {
     const m = normAlignMode(mode);
     const wanted = m === 'subtitle-only' ? ['none', 'unchecked'] : ['none', 'unchecked', 'matched'];
     return this.listMovies()
-      .filter((movie) => !isCameraClipMovie(movie) && wanted.includes((movie.sub && movie.sub.status) || 'none'))
+      .filter((movie) => !isCameraClipMovie(movie) && (
+        wanted.includes((movie.sub && movie.sub.status) || 'none')
+        || !this._hasTargetActiveSubtitle(movie)
+      ))
       .map((movie) => movie.id);
   }
 
@@ -2423,6 +3109,462 @@ class LibraryService {
     return this.lastPipeline;
   }
 
+  // ---------------------------------------------------------------- Pillar 1 & Pillar 4: zero-leak coverage, T->S, extract, opaque mask, lossless remux, AI cue translation
+
+  getSubtitleCoverage(movieId) {
+    const movie = this.getMovie(movieId);
+    const cov = this._computeSubtitleCoverage(movie);
+    const bakPath = backupVideoPathFor(movie.path);
+    return {
+      ...cov,
+      isOpaqueMask: Boolean(movie.sub && movie.sub.isOpaqueMask),
+      usedDefaultTag: Boolean(movie.sub && movie.sub.usedDefaultTag),
+      hasRemuxBackup: Boolean(movie.path && fs.existsSync(bakPath)),
+      remuxBackupPath: movie.path && fs.existsSync(bakPath) ? bakPath : null,
+      hasDolbyVision: Boolean(movie.hasDolbyVision),
+    };
+  }
+
+  /** Backup-and-disable all non-target-language external subtitle files next to the video (never deletes user files). */
+  async disableWrongLangExternalSubtitles(movieId) {
+    const movie = this.getMovie(movieId);
+    const sub = this._ensureSub(movie);
+    const wantLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const allExternals = this._detectLocalSubtitles(movie.path);
+    const activeResolved = sub.activePath ? path.resolve(sub.activePath) : '';
+    const disabled = [];
+    const kept = [];
+    const errors = [];
+
+    let activeDisabled = false;
+    for (const item of allExternals) {
+      const resolved = path.resolve(item.path);
+      if (isLangMatch(item.langCode, wantLang)) {
+        kept.push(item);
+        continue;
+      }
+      try {
+        const dest = backupFileName(item.path, '.disabled.bak');
+        fs.renameSync(item.path, dest);
+        disabled.push({ originalPath: item.path, backupPath: dest, langCode: item.langCode, langLabel: item.langLabel });
+        if (resolved === activeResolved) activeDisabled = true;
+      } catch (err) {
+        errors.push(`${path.basename(item.path)}：${err.message}`);
+      }
+    }
+
+    const remaining = this._detectLocalSubtitles(movie.path);
+    sub.externalSubtitles = remaining;
+    if (activeDisabled) {
+      const replacement = remaining.find((r) => isLangMatch(r.langCode, wantLang)) || null;
+      if (replacement) {
+        sub.activePath = replacement.path;
+        sub.activeLang = replacement.langCode;
+        sub.activeLangLabel = replacement.langLabel;
+        sub.langMatchesTarget = true;
+      } else {
+        sub.activePath = null;
+        sub.activeLang = null;
+        sub.activeLangLabel = null;
+        sub.langMatchesTarget = false;
+        sub.status = 'none';
+        sub.summary = '已停用非目标语言外挂字幕';
+      }
+    }
+    const now = nowIso();
+    if (disabled.length) {
+      sub.logs = [{
+        at: now,
+        action: 'disable-wrong-ext',
+        message: `已一键备份停用 ${disabled.length} 个非目标语言外挂字幕（.disabled.bak，未删除原文件）：${disabled.map((d) => path.basename(d.originalPath)).join('、')}`,
+      }, ...(sub.logs || [])].slice(0, 50);
+    }
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'subtitle-disable-wrong-ext' });
+    return { disabled, kept, remaining, errors, movie };
+  }
+
+  /** Safely disable a superseded active subtitle by renaming it to `.disabled.bak` (never deleting user data). */
+  _disableSupersededActiveSubtitle(oldActivePath, newFinalPath) {
+    if (!oldActivePath || !newFinalPath) return null;
+    try {
+      if (path.resolve(oldActivePath) === path.resolve(newFinalPath)) return null;
+      if (!fs.existsSync(oldActivePath)) return null;
+      let dest = `${oldActivePath}.disabled.bak`;
+      if (fs.existsSync(dest)) {
+        dest = `${oldActivePath}.${Date.now()}.disabled.bak`;
+      }
+      fs.renameSync(oldActivePath, dest);
+      return dest;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** Offline Traditional-to-Simplified Chinese subtitle conversion (no network or AI needed). */
+  async convertSubtitleToSimplified(movieId, { sourcePath = null, opaqueMask = null } = {}) {
+    const movie = this.getMovie(movieId);
+    const sub = this._ensureSub(movie);
+    const oldActivePath = sub.activePath || null;
+    const targetFile = sourcePath || sub.activePath;
+    if (!targetFile || !fs.existsSync(targetFile)) {
+      throw new Error('没有找到可进行繁转简的字幕文件');
+    }
+    const buf = fs.readFileSync(targetFile);
+    const decoded = detectAndDecode(buf);
+    const rawExt = path.extname(targetFile).slice(1).toLowerCase() || sub.ext || 'srt';
+    const ext = SUB_EXTS.includes(rawExt) ? rawExt : 'srt';
+    const parsed = parseSubtitle(decoded.text, ext);
+    if (!parsed.cues.length) throw new Error('字幕文件无法解析出有效对白，无法执行繁转简');
+
+    const convertedText = convertSubtitleTraditionalToSimplified(decoded.text, ext);
+    const useOpaqueMask = opaqueMask === null ? Boolean(sub.isOpaqueMask || this.config.opaqueMaskMode) : Boolean(opaqueMask);
+    let finalText = convertedText;
+    let outExt = ext;
+    if (useOpaqueMask) {
+      const reparsed = parseSubtitle(convertedText, ext);
+      finalText = generateOpaqueMaskAss(reparsed.cues, { title: movie.meta?.title || movie.parsed?.cleanTitle || movie.filename });
+      outExt = 'ass';
+    }
+
+    const written = await this._writeManagedSubtitle(movie, outExt, Buffer.from(finalText, 'utf8'), {
+      backupExisting: true,
+      targetLang: 'zh-CN',
+    });
+    this._disableSupersededActiveSubtitle(oldActivePath, written.finalPath);
+
+    const now = nowIso();
+    const allExternals = this._detectLocalSubtitles(movie.path);
+    const prevLogs = Array.isArray(sub.logs) ? sub.logs : [];
+    movie.sub = {
+      ...sub,
+      status: sub.status === 'none' ? 'unchecked' : sub.status,
+      activePath: written.finalPath,
+      ext: written.ext,
+      storage: written.storage,
+      source: sub.source || 'local',
+      activeLang: 'zh-CN',
+      activeLangLabel: langLabel('zh-CN'),
+      languageText: '简体中文（离线繁转简）',
+      langMatchesTarget: isLangMatch('zh-CN', this.config.subtitleLang),
+      isOpaqueMask: useOpaqueMask,
+      usedDefaultTag: Boolean(written.usedDefaultTag),
+      externalSubtitles: allExternals,
+      encoding: 'utf-8',
+      cuesCount: parsed.cues.length,
+      logs: [{
+        at: now,
+        action: 't2s',
+        message: `已离线繁转简（${parsed.cues.length} 条对白）→ ${path.basename(written.finalPath)}${useOpaqueMask ? '（已保留硬字幕黑底遮罩）' : ''}`,
+      }, ...prevLogs].slice(0, 50),
+    };
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'subtitle-t2s' });
+    return movie;
+  }
+
+  /** Losslessly extract an embedded text subtitle track (`0:s:<subIndex>`), with optional offline T->S conversion. */
+  async extractEmbeddedSubtitleTrack(movieId, subIndex = 0, { convertToSimplified = false, opaqueMask = null } = {}) {
+    const movie = this.getMovie(movieId);
+    if (!this.ffmpegPath) throw new Error('未检测到 ffmpeg，无法提取内置字幕轨');
+    const streams = Array.isArray(movie.subtitleStreams) ? movie.subtitleStreams : [];
+    const idx = Number(subIndex);
+    const stream = streams.find((s) => Number(s.subIndex) === idx) || streams[idx] || null;
+    if (!stream) throw new Error(`未找到序号为 ${idx} 的内置字幕轨`);
+    if (stream.isBitmap) {
+      throw new Error(`内置轨 #${idx}（${stream.codec}）是位图字幕（PGS/VobSub），无法直接提取为文本；请改用「搜字幕」或抓取外语文本字幕后由 AI 翻译`);
+    }
+
+    const extracted = await extractEmbeddedSubtitle(this.ffmpegPath, movie.path, idx, { codec: stream.codec });
+    let text = extracted.text;
+    let outExt = extracted.ext.replace(/^\./, '').toLowerCase();
+    if (!SUB_EXTS.includes(outExt)) outExt = 'srt';
+    if (convertToSimplified) {
+      text = convertSubtitleTraditionalToSimplified(text, outExt);
+    }
+    const parsed = parseSubtitle(text, outExt);
+    if (!parsed.cues.length) throw new Error('提取到的内置字幕轨不含有效对白');
+
+    const useOpaqueMask = opaqueMask === null ? Boolean(this.config.opaqueMaskMode) : Boolean(opaqueMask);
+    if (useOpaqueMask) {
+      text = generateOpaqueMaskAss(parsed.cues, { title: movie.meta?.title || movie.parsed?.cleanTitle || movie.filename });
+      outExt = 'ass';
+    }
+
+    const sub = this._ensureSub(movie);
+    const oldActivePath = sub.activePath || null;
+    const detected = convertToSimplified ? { langCode: 'zh-CN' } : detectLangFromText(text);
+    const activeLang = convertToSimplified ? 'zh-CN' : (detected.langCode !== 'und' ? detected.langCode : (stream.langCode || 'und'));
+    const written = await this._writeManagedSubtitle(movie, outExt, Buffer.from(text, 'utf8'), {
+      backupExisting: true,
+      targetLang: activeLang === 'und' ? this.config.subtitleLang : activeLang,
+    });
+    this._disableSupersededActiveSubtitle(oldActivePath, written.finalPath);
+
+    const now = nowIso();
+    const allExternals = this._detectLocalSubtitles(movie.path);
+    movie.sub = {
+      ...sub,
+      status: 'unchecked',
+      activePath: written.finalPath,
+      ext: written.ext,
+      storage: written.storage,
+      source: 'extracted-embedded',
+      extractedFromSubIndex: idx,
+      activeLang,
+      activeLangLabel: langLabel(activeLang),
+      languageText: `${langLabel(activeLang)}${convertToSimplified ? '（内置繁转简）' : '（提取内置轨）'}`,
+      langMatchesTarget: isLangMatch(activeLang, this.config.subtitleLang),
+      isOpaqueMask: useOpaqueMask,
+      usedDefaultTag: Boolean(written.usedDefaultTag),
+      externalSubtitles: allExternals,
+      encoding: 'utf-8',
+      cuesCount: parsed.cues.length,
+      summary: `⏳ 已提取内置轨 #${idx}（${parsed.cues.length} 条对白）`,
+      logs: [{
+        at: now,
+        action: 'extract-embedded',
+        message: `已无损提取内置字幕轨 #${idx}（${stream.langLabel || stream.rawLang}/${stream.codec}${convertToSimplified ? ' → 离线繁转简' : ''}）→ ${path.basename(written.finalPath)}`,
+      }, ...(sub.logs || [])].slice(0, 50),
+    };
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'subtitle-extract' });
+    return movie;
+  }
+
+  /** Generate a dual-layer full-width opaque black mask ASS subtitle to completely cover burned-in hardsubs. */
+  async generateOpaqueMaskSubtitle(movieId, { enable = true } = {}) {
+    const movie = this.getMovie(movieId);
+    const sub = this._ensureSub(movie);
+    const oldActivePath = sub.activePath || null;
+    if (!sub.activePath || !fs.existsSync(sub.activePath)) {
+      throw new Error('当前没有可用的外挂字幕文件，请先下载或提取字幕');
+    }
+    const buf = fs.readFileSync(sub.activePath);
+    const decoded = detectAndDecode(buf);
+    const curExt = sub.ext || path.extname(sub.activePath).slice(1).toLowerCase() || 'srt';
+    const parsed = parseSubtitle(decoded.text, curExt);
+    if (!parsed.cues.length) throw new Error('当前字幕无法解析出有效对白');
+
+    let outText;
+    let outExt;
+    if (enable) {
+      outText = generateOpaqueMaskAss(parsed.cues, {
+        title: movie.meta?.title || movie.parsed?.cleanTitle || movie.filename,
+      });
+      outExt = 'ass';
+    } else {
+      outText = serializeSrt(parsed.cues);
+      outExt = 'srt';
+    }
+    const activeLang = sub.activeLang || normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const written = await this._writeManagedSubtitle(movie, outExt, Buffer.from(outText, 'utf8'), {
+      backupExisting: true,
+      targetLang: activeLang === 'und' ? this.config.subtitleLang : activeLang,
+    });
+    this._disableSupersededActiveSubtitle(oldActivePath, written.finalPath);
+    const now = nowIso();
+    const allExternals = this._detectLocalSubtitles(movie.path);
+    movie.sub = {
+      ...sub,
+      activePath: written.finalPath,
+      ext: written.ext,
+      storage: written.storage,
+      isOpaqueMask: Boolean(enable),
+      usedDefaultTag: Boolean(written.usedDefaultTag),
+      externalSubtitles: allExternals,
+      encoding: 'utf-8',
+      cuesCount: parsed.cues.length,
+      logs: [{
+        at: now,
+        action: 'opaque-mask',
+        message: enable
+          ? `已生成全屏宽双层纯黑无死角遮罩字幕（MaskBar 21% 全宽黑底 + MaskText）→ ${path.basename(written.finalPath)}`
+          : `已关闭黑底遮罩并还原为标准 SRT（旧遮罩已备份为 .disabled.bak）→ ${path.basename(written.finalPath)}`,
+      }, ...(sub.logs || [])].slice(0, 50),
+    };
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'subtitle-opaque-mask' });
+    return movie;
+  }
+
+  /** Pre-flight safety check before lossless container-level remux. */
+  checkRemuxSafetyForMovie(movieId) {
+    const movie = this.getMovie(movieId);
+    const safety = checkRemuxSafety(movie.path, { hasDolbyVision: Boolean(movie.hasDolbyVision) });
+    const bakPath = backupVideoPathFor(movie.path);
+    return {
+      ...safety,
+      hasBackup: Boolean(movie.path && fs.existsSync(bakPath)),
+      backupPath: movie.path && fs.existsSync(bakPath) ? bakPath : null,
+      hasFfmpeg: Boolean(this.ffmpegPath),
+    };
+  }
+
+  /**
+   * Guarded lossless container-level remux (`ffmpeg -c copy`):
+   *  - mode = 'strip_embedded': removes all wrong-language embedded subtitle tracks.
+   *  - mode = 'replace_with_target': removes all embedded subtitle tracks and embeds the current active target subtitle as the sole default track.
+   */
+  async remuxMovieSubtitles(movieId, { mode = 'strip_embedded' } = {}) {
+    const movie = this.getMovie(movieId);
+    if (!this.ffmpegPath) throw new Error('未检测到 ffmpeg，无法执行无损重封装');
+    const sub = this._ensureSub(movie);
+    const wantLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const subtitlePath = mode === 'replace_with_target' ? sub.activePath : null;
+    if (mode === 'replace_with_target' && (!subtitlePath || !fs.existsSync(subtitlePath))) {
+      throw new Error('请先准备好目标语言外挂字幕，再执行「彻底替换为唯一默认目标语言轨」');
+    }
+
+    const origProbe = await this._probe(this.ffmpegPath, movie.path);
+    const res = await remuxVideoSubtitles(this.ffmpegPath, {
+      videoPath: movie.path,
+      mode,
+      subtitlePath,
+      subtitleLang: sub.activeLang && sub.activeLang !== 'und' ? sub.activeLang : wantLang,
+      subtitleTitle: langLabel(sub.activeLang && sub.activeLang !== 'und' ? sub.activeLang : wantLang),
+      probeInfo: origProbe,
+    });
+
+    const newStat = fs.statSync(movie.path);
+    const newStreams = Array.isArray(res.probe && res.probe.subtitleStreams) ? res.probe.subtitleStreams : [];
+    movie.size = newStat.size;
+    movie.mtimeMs = Math.round(newStat.mtimeMs);
+    movie.subtitleStreams = newStreams;
+    movie.embeddedSubCount = newStreams.length;
+    movie.hasEmbeddedSub = newStreams.length > 0;
+    movie.subProbeVersion = SUB_PROBE_VERSION;
+    movie.remuxBackupPath = res.backupPath;
+    const now = nowIso();
+    sub.logs = [{
+      at: now,
+      action: 'remux',
+      message: mode === 'replace_with_target'
+        ? `已无损重封装视频：移除原内置字幕并写入唯一默认目标语言轨（原片已备份为 ${path.basename(res.backupPath)}）`
+        : `已无损重封装视频：移除全部旧内置字幕轨（原片已备份为 ${path.basename(res.backupPath)}）`,
+    }, ...(sub.logs || [])].slice(0, 50);
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'remux' });
+    return { ...res, movie };
+  }
+
+  /** Restore original video from `<videoPath>.orig_video.bak` created by remux. */
+  async restoreOriginalMovieVideo(movieId) {
+    const movie = this.getMovie(movieId);
+    const res = restoreOriginalVideo(movie.path);
+    let probed = null;
+    if (this.ffmpegPath && this._probe) {
+      try { probed = await this._probe(this.ffmpegPath, movie.path); } catch (_) { /* ignore */ }
+    }
+    const newStat = fs.statSync(movie.path);
+    movie.size = newStat.size;
+    movie.mtimeMs = Math.round(newStat.mtimeMs);
+    if (probed) {
+      movie.subtitleStreams = Array.isArray(probed.subtitleStreams) ? probed.subtitleStreams : [];
+      movie.embeddedSubCount = movie.subtitleStreams.length;
+      movie.hasEmbeddedSub = movie.subtitleStreams.length > 0;
+      movie.subProbeVersion = SUB_PROBE_VERSION;
+    }
+    movie.remuxBackupPath = null;
+    const sub = this._ensureSub(movie);
+    const now = nowIso();
+    sub.logs = [{
+      at: now,
+      action: 'remux-restore',
+      message: `已从备份还原原始视频文件（${path.basename(res.restoredFrom || res.backupPath || backupVideoPathFor(movie.path))}）`,
+    }, ...(sub.logs || [])].slice(0, 50);
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'remux-restore' });
+    return { ...res, movie };
+  }
+
+  /** Pillar 4: AI subtitle translation preserving 100% cue count & zero timestamp drift. */
+  async aiTranslateSubtitle(movieId, { targetLang = null, mode = 'target-only', sourcePath = null, opaqueMask = null, alignAfter = false, batchSize = 25 } = {}) {
+    if (!this.ai || !this.ai.isEnabled()) {
+      throw new Error('AI 智能助手未开启，请先到「设置与数据源 → AI 智能助手」开启');
+    }
+    const movie = this.getMovie(movieId);
+    const sub = this._ensureSub(movie);
+    const oldActivePath = sub.activePath || null;
+    const srcFile = sourcePath || sub.activePath;
+    if (!srcFile || !fs.existsSync(srcFile)) {
+      throw new Error('没有找到可供翻译的字幕文件，请先提取内置文本轨或下载外语字幕');
+    }
+    const buf = fs.readFileSync(srcFile);
+    const decoded = detectAndDecode(buf);
+    const rawExt = path.extname(srcFile).slice(1).toLowerCase() || sub.ext || 'srt';
+    const ext = SUB_EXTS.includes(rawExt) ? rawExt : 'srt';
+    const parsed = parseSubtitle(decoded.text, ext);
+    if (!parsed.cues.length) throw new Error('源字幕无法解析出有效对白，无法执行 AI 翻译');
+
+    const wantLang = normSubtitleLang(targetLang || this.config.subtitleLang || 'zh-CN');
+    const cleanMode = mode === 'bilingual' ? 'bilingual' : 'target-only';
+    const tr = await this.ai.translateSubtitleCues({
+      cues: parsed.cues,
+      targetLang: wantLang === 'any' ? 'zh-CN' : wantLang,
+      sourceLang: sub.activeLang || 'auto',
+      mode: cleanMode,
+      title: movie.meta?.title || movie.parsed?.cleanTitle || movie.filename,
+      intro: movie.meta?.intro || '',
+      batchSize,
+      onProgress: (p) => {
+        this.emit('subtitle:translateProgress', { movieId, ...p });
+      },
+    });
+
+    const useOpaqueMask = opaqueMask === null ? Boolean(this.config.opaqueMaskMode || sub.isOpaqueMask) : Boolean(opaqueMask);
+    const outExt = useOpaqueMask ? 'ass' : 'srt';
+    const outText = useOpaqueMask
+      ? generateOpaqueMaskAss(tr.cues, { title: movie.meta?.title || movie.parsed?.cleanTitle || movie.filename })
+      : serializeSrt(tr.cues);
+
+    const written = await this._writeManagedSubtitle(movie, outExt, Buffer.from(outText, 'utf8'), {
+      backupExisting: true,
+      targetLang: wantLang === 'any' ? 'zh-CN' : wantLang,
+    });
+    this._disableSupersededActiveSubtitle(oldActivePath, written.finalPath);
+
+    const now = nowIso();
+    const allExternals = this._detectLocalSubtitles(movie.path);
+    const activeLang = wantLang === 'any' ? 'zh-CN' : wantLang;
+    movie.sub = {
+      ...sub,
+      status: 'unchecked',
+      activePath: written.finalPath,
+      ext: written.ext,
+      storage: written.storage,
+      source: 'ai-translate',
+      activeLang,
+      activeLangLabel: langLabel(activeLang),
+      languageText: `${langLabel(activeLang)}（AI 翻译 · ${cleanMode === 'bilingual' ? '双语' : '纯目标语'}）`,
+      langMatchesTarget: isLangMatch(activeLang, this.config.subtitleLang),
+      isOpaqueMask: useOpaqueMask,
+      usedDefaultTag: Boolean(written.usedDefaultTag),
+      externalSubtitles: allExternals,
+      encoding: 'utf-8',
+      cuesCount: tr.cues.length,
+      translateMode: cleanMode,
+      translateFallbackCount: tr.fallbackCount || 0,
+      summary: `⏳ AI 翻译完成（${tr.cues.length} 条对白，时间轴 100% 保留）`,
+      logs: [{
+        at: now,
+        action: 'ai-translate',
+        message: `AI 翻译字幕完成：${tr.cues.length} 条对白（模式：${cleanMode === 'bilingual' ? '双语对照' : '仅目标语言'}${tr.fallbackCount ? `，${tr.fallbackCount} 条保留原文` : ''}）→ ${path.basename(written.finalPath)}`,
+      }, ...(sub.logs || [])].slice(0, 50),
+    };
+    movie.updatedAt = now;
+    this._saveLibrary();
+    this.emit('library:updated', { reason: 'subtitle-ai-translate' });
+    if (alignAfter) return this._alignCurrentSubtitle(movie);
+    return movie;
+  }
+
   // ---------------------------------------------------------------- playback
 
   launchExternalPlayer(movieId) {
@@ -2451,4 +3593,4 @@ class LibraryService {
   }
 }
 
-module.exports = { LibraryService, AUTO_ACCEPT_SCORE, AUTO_ACCEPT_TITLE_SIM };
+module.exports = { LibraryService, AUTO_ACCEPT_SCORE, AUTO_ACCEPT_TITLE_SIM, isCircuitOutageError };

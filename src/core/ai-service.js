@@ -565,12 +565,16 @@ class AiService {
     return { title, originalTitle, year };
   }
 
-  /** 2) Translate English IMDb title/intro into natural Chinese. */
-  async translateMovieMeta({ title = '', originalTitle = '', intro = '' } = {}) {
+  /** 2) Translate English IMDb title/intro into natural Chinese (Simplified or Traditional). */
+  async translateMovieMeta({ title = '', originalTitle = '', intro = '', targetLang = 'zh-CN' } = {}) {
     const srcTitle = String(originalTitle || title || '').trim();
     const srcIntro = String(intro || '').trim();
     if (!srcTitle && !srcIntro) throw new Error('没有可翻译的英文资料');
-    const sys = '你是专业电影资料翻译。把给定的英文片名译为常见的中文译名（titleZh），把英文简介译为流畅自然的中文（introZh）。只输出 JSON：{"titleZh":"...","introZh":"..."}，不要输出解释。若某项为空则返回空字符串。';
+    const langLower = String(targetLang || 'zh-CN').toLowerCase();
+    const isTrad = langLower === 'zh-tw' || langLower === 'zh-hk' || langLower === 'zh-hant';
+    const sys = isTrad
+      ? '你是專業電影資料翻譯。把給定的英文片名譯為常見的繁體中文譯名（titleZh），把英文簡介譯為流暢自然的繁體中文（introZh）。只輸出 JSON：{"titleZh":"...","introZh":"..."}，不要輸出解釋。若某項為空則回傳空字串。'
+      : '你是专业电影资料翻译。把给定的英文片名译为常见的中文译名（titleZh），把英文简介译为流畅自然的中文（introZh）。只输出 JSON：{"titleZh":"...","introZh":"..."}，不要输出解释。若某项为空则返回空字符串。';
     const user = `英文片名：${srcTitle || '（无）'}\n英文简介：${srcIntro ? srcIntro.slice(0, 1800) : '（无）'}`;
     const r = await this.complete([{ role: 'system', content: sys }, { role: 'user', content: user }], { temperature: 0.2, maxTokens: 900, timeoutMs: 120000 });
     let obj;
@@ -650,6 +654,159 @@ class AiService {
       issues,
       linesChecked: lines.length,
       checkedAt: nowIso(),
+    };
+  }
+
+  /**
+   * 5) Timeline-preserving batch AI subtitle translation for obscure/foreign films.
+   *    - Batches 20~30 cues with 3~5 prior translated lines + film title/intro as context.
+   *    - Explicitly numbers every cue index (`1..N`) and strictly verifies completeness.
+   *    - Automatically splits/retries failing batches down to single cues, guaranteeing 100% cue count
+   *      and zero startMs/endMs drift.
+   *    - Modes: 'target-only' (default, pure target language) or 'bilingual' (translated + original).
+   */
+  async translateSubtitleCues({
+    cues = [],
+    targetLang = 'zh-CN',
+    sourceLang = 'auto',
+    mode = 'target-only',
+    title = '',
+    intro = '',
+    batchSize = 25,
+    onProgress = null,
+    signal = null,
+  } = {}) {
+    if (!Array.isArray(cues) || !cues.length) {
+      throw new Error('字幕条目为空，无法翻译');
+    }
+    const targetNames = {
+      'zh-CN': '简体中文',
+      'zh-TW': '繁體中文',
+      en: 'English',
+      ja: '日本語',
+      ko: '한국어',
+    };
+    const targetName = targetNames[targetLang] || '简体中文';
+    const cleanBatchSize = Math.max(1, Math.min(30, Number(batchSize) || 25));
+    const bilingual = mode === 'bilingual';
+
+    const parseBatchTranslations = (rawContent, expectedCount) => {
+      let obj;
+      try { obj = extractJson(rawContent); } catch (_) { return null; }
+      const map = new Map();
+      const arr = Array.isArray(obj) ? obj : (Array.isArray(obj?.items) ? obj.items : (Array.isArray(obj?.translations) ? obj.translations : null));
+      if (arr) {
+        for (let k = 0; k < arr.length; k += 1) {
+          const item = arr[k];
+          if (typeof item === 'string') {
+            map.set(k + 1, item.trim());
+          } else if (item && typeof item === 'object') {
+            const idx = Number(item.i ?? item.index ?? item.id ?? (k + 1));
+            const txt = String(item.t ?? item.text ?? item.translation ?? '').trim();
+            if (Number.isInteger(idx) && idx >= 1 && idx <= expectedCount && txt) {
+              map.set(idx, txt);
+            }
+          }
+        }
+      } else if (obj && typeof obj === 'object') {
+        for (const [k, v] of Object.entries(obj)) {
+          const idx = Number(k);
+          if (Number.isInteger(idx) && idx >= 1 && idx <= expectedCount && typeof v === 'string' && v.trim()) {
+            map.set(idx, v.trim());
+          }
+        }
+      }
+      if (map.size !== expectedCount) return null;
+      const ordered = [];
+      for (let i = 1; i <= expectedCount; i += 1) {
+        const val = map.get(i);
+        if (!val) return null;
+        ordered.push(val);
+      }
+      return ordered;
+    };
+
+    const translateSlice = async (slice, prevContext, attempt = 0) => {
+      if (signal && signal.aborted) throw new Error('用户已取消翻译');
+      const sys = [
+        `你是专业影视字幕翻译。请把下面带编号的 ${slice.length} 条影视对白准确、自然地翻译为${targetName}。`,
+        '硬性要求：',
+        `1. 必须严格返回恰好 ${slice.length} 条，编号从 1 到 ${slice.length} 一一对应，绝不能合并、拆分、漏翻或串行。`,
+        '2. 只输出纯 JSON 对象：{"items":[{"i":1,"t":"译文"},...]}，不要输出解释或多余文字。',
+        '3. 译文保留原意和口语风格，多行对白可用 \\n 分隔，不要包含时间戳。',
+      ].join('\n');
+      const ctxLines = prevContext.slice(-5).map((line, i) => `前文${i + 1}: ${line}`).join('\n');
+      const numbered = slice.map((c, idx) => `${idx + 1}. ${stripMarkup(c.text).replace(/\r?\n/g, ' \\n ')}`).join('\n');
+      const user = [
+        title ? `影片：${title}` : '',
+        intro ? `简介：${String(intro).slice(0, 260)}` : '',
+        sourceLang && sourceLang !== 'auto' ? `源语言：${sourceLang}` : '',
+        ctxLines ? `上文参考（仅供衔接，无需翻译）：\n${ctxLines}` : '',
+        `待翻译对白（共 ${slice.length} 条）：\n${numbered}`,
+      ].filter(Boolean).join('\n\n');
+
+      try {
+        const r = await this.complete(
+          [{ role: 'system', content: sys }, { role: 'user', content: user }],
+          { temperature: 0.15, maxTokens: Math.min(4096, Math.max(600, slice.length * 110)), timeoutMs: 120000 },
+        );
+        const parsed = parseBatchTranslations(r.content, slice.length);
+        if (parsed && parsed.length === slice.length) return parsed;
+      } catch (err) {
+        if (signal && signal.aborted) throw err;
+        // Fall through to retry / split logic
+      }
+
+      // Retry once at same size, then divide-and-conquer down to single cue so no cue is ever dropped
+      if (attempt < 1) {
+        return translateSlice(slice, prevContext, attempt + 1);
+      }
+      if (slice.length > 1) {
+        const mid = Math.ceil(slice.length / 2);
+        const left = await translateSlice(slice.slice(0, mid), prevContext, 0);
+        const right = await translateSlice(slice.slice(mid), [...prevContext, ...left].slice(-5), 0);
+        return [...left, ...right];
+      }
+      // Single-cue last fallback: preserve original text so cue count & timestamps never drift
+      fallbackCount += 1;
+      return [stripMarkup(slice[0].text) || String(slice[0].text || '')];
+    };
+
+    const totalBatches = Math.ceil(cues.length / cleanBatchSize);
+    const translatedCues = [];
+    const rollingContext = [];
+    let fallbackCount = 0;
+
+    for (let b = 0; b < totalBatches; b += 1) {
+      const start = b * cleanBatchSize;
+      const slice = cues.slice(start, start + cleanBatchSize);
+      const texts = await translateSlice(slice, rollingContext, 0);
+      for (let k = 0; k < slice.length; k += 1) {
+        const orig = slice[k];
+        const cleanOrig = stripMarkup(orig.text).trim();
+        const tr = String(texts[k] || '').replace(/\\n/g, '\n').trim() || cleanOrig;
+        const finalText = bilingual && cleanOrig && tr !== cleanOrig ? `${tr}\n${cleanOrig}` : tr;
+        translatedCues.push({
+          startMs: orig.startMs,
+          endMs: orig.endMs,
+          text: finalText,
+        });
+        rollingContext.push(tr.replace(/\n/g, ' '));
+        if (rollingContext.length > 5) rollingContext.shift();
+      }
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({ done: translatedCues.length, total: cues.length, batch: b + 1, totalBatches });
+        } catch (_) { /* ignore */ }
+      }
+    }
+
+    return {
+      cues: translatedCues,
+      total: translatedCues.length,
+      fallbackCount,
+      targetLang,
+      mode: bilingual ? 'bilingual' : 'target-only',
     };
   }
 }

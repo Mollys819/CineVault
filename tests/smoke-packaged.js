@@ -169,7 +169,7 @@ class CDP {
 
   // Local mock GitHub Releases server to exercise startup silent auto-check, badge/toast push, and in-app download + SHA-256 verification.
   const updatePort = await freePort();
-  const mockUpdatePayload = Buffer.concat([Buffer.from('PK\x03\x04CINEVAULT-SMOKE-UPDATE-1.2.0'), crypto.randomBytes(64 * 1024)]);
+  const mockUpdatePayload = Buffer.concat([Buffer.from('PK\x03\x04CINEVAULT-SMOKE-UPDATE-1.3.0'), crypto.randomBytes(64 * 1024)]);
   const mockUpdateSha = crypto.createHash('sha256').update(mockUpdatePayload).digest('hex');
   const updateRequests = [];
   const updateServer = http.createServer((req, res) => {
@@ -177,16 +177,16 @@ class CDP {
     if (req.url === '/repos/Mollys819/CineVault/releases/latest') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        tag_name: 'v1.2.0',
-        name: 'CineVault v1.2.0',
-        body: '## v1.2.0 更新亮点\n- 应用内推送提醒与一键直连更新\n- SHA-256 完整性校验与签名保护',
-        html_url: 'https://github.com/Mollys819/CineVault/releases/tag/v1.2.0',
+        tag_name: 'v1.3.0',
+        name: 'CineVault v1.3.0',
+        body: '## v1.3.0 更新亮点\n- 应用内推送提醒与一键直连更新\n- SHA-256 完整性校验与签名保护',
+        html_url: 'https://github.com/Mollys819/CineVault/releases/tag/v1.3.0',
         published_at: '2026-12-29T00:00:00Z',
         assets: [
           {
-            name: 'CineVault-1.2.0-mac-arm64.zip',
+            name: 'CineVault-1.3.0-mac-arm64.zip',
             size: mockUpdatePayload.length,
-            browser_download_url: `http://127.0.0.1:${updatePort}/download/CineVault-1.2.0-mac-arm64.zip`,
+            browser_download_url: `http://127.0.0.1:${updatePort}/download/CineVault-1.3.0-mac-arm64.zip`,
           },
           {
             name: 'SHA256SUMS.txt',
@@ -199,10 +199,10 @@ class CDP {
     }
     if (req.url === '/download/SHA256SUMS.txt') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end(`${mockUpdateSha}  CineVault-1.2.0-mac-arm64.zip\n`);
+      res.end(`${mockUpdateSha}  CineVault-1.3.0-mac-arm64.zip\n`);
       return;
     }
-    if (req.url === '/download/CineVault-1.2.0-mac-arm64.zip') {
+    if (req.url === '/download/CineVault-1.3.0-mac-arm64.zip') {
       res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': String(mockUpdatePayload.length) });
       res.end(mockUpdatePayload);
       return;
@@ -283,7 +283,7 @@ class CDP {
     };
     await cdp.send('Runtime.enable'); await cdp.send('Log.enable'); await cdp.send('Page.enable');
     await cdp.send('Page.reload', { ignoreCache: true });
-    await waitFor(`Boolean(window.cv && document.querySelector('#poster-grid') && document.querySelector('#version-label') && /1\\.1\\.0/.test(document.querySelector('#version-label').textContent))`, '页面初始化完成', 20000);
+    await waitFor(`Boolean(window.cv && document.querySelector('#poster-grid') && document.querySelector('#version-label') && /1\\.2\\.0/.test(document.querySelector('#version-label').textContent))`, '页面初始化完成', 20000);
 
     // ============================================================ 1. boot / preload / packaged info
     console.log('\n── 1. 打包应用启动、preload 桥、打包信息');
@@ -296,7 +296,7 @@ class CDP {
     const info = await evaluate(`window.cv.invoke('app:info')`);
     evidence.info = info;
     check(info.packaged === true, 'app.isPackaged = true（运行的是打包后的应用）');
-    check(info.name === '影库管家 CineVault' && String(info.version) === '1.1.0', '应用名与版本', `${info.name} ${info.version}`);
+    check(info.name === '影库管家 CineVault' && String(info.version) === '1.2.0', '应用名与版本', `${info.name} ${info.version}`);
     check(info.arch === 'arm64' && info.electron === '45.8.2', 'Electron 45.8.2 / arm64', `electron=${info.electron} chrome=${info.chrome} node=${info.node} arch=${info.arch}`);
     check(typeof info.ffmpegPath === 'string' && info.ffmpegPath === path.join(APP, 'Contents', 'Resources', 'bin', 'mac-arm64', 'ffmpeg'), '打包后从 resources/bin/mac-arm64/ffmpeg 定位 ffmpeg', info.ffmpegPath);
     check(info.ffmpegPath.startsWith(APP), 'ffmpeg 路径位于 .app 包内（非系统/仓库路径）');
@@ -314,18 +314,35 @@ class CDP {
     check(/script-src 'self'/.test(initUi.csp) && /default-src 'self'/.test(initUi.csp), 'CSP 生效（无内联脚本、默认 self）');
     await screenshot('ui-smoke-01-empty.png');
 
+    // ============================================================ 1b. v1.2.0 What's New startup modal & version footer entry
+    console.log('\n── 1b. 启动自动弹出「更新内容说明（What\'s New）」弹窗与侧边栏版本重开入口');
+    const wnAuto = await waitFor(`(() => { const m = document.querySelector('#modal-root .whatsnew-modal, #btn-whatsnew-ack'); if (!m) return null; const root = document.querySelector('#modal-root'); const histDetails = root.querySelector('details'); if (histDetails && !histDetails.open) histDetails.open = true; return { text: root.innerText.replace(/\\s+/g, ' '), hasDetails: !!histDetails, hasAck: !!document.querySelector('#btn-whatsnew-ack'), hasChk: !!document.querySelector('#wn-always-show'), hasOnline: !!document.querySelector('#btn-whatsnew-check-online'), versionBtn: (document.querySelector('#version-label') || {}).innerText || '' }; })()`, '首次启动自动弹出 v1.2.0 更新说明弹窗', 10000);
+    evidence.whatsNewStartup = { hasAck: wnAuto.hasAck, hasChk: wnAuto.hasChk, hasOnline: wnAuto.hasOnline, hasDetails: wnAuto.hasDetails, versionBtn: wnAuto.versionBtn.trim(), preview: wnAuto.text.slice(0, 160) };
+    check(wnAuto.hasAck && wnAuto.hasChk && wnAuto.hasOnline && wnAuto.hasDetails && wnAuto.text.includes('1.2.0') && wnAuto.text.includes('1.1.0') && wnAuto.text.includes('1.0.0'), '首次启动自动弹出 v1.2.0 更新说明（含本次更新卡片、历史版本折叠、每次启动开关、主确认按钮）', wnAuto.versionBtn.trim());
+    check(wnAuto.versionBtn.includes('CineVault v1.2.0') && wnAuto.versionBtn.includes('查看更新内容'), '侧边栏底部常驻版本入口显示「CineVault v1.2.0 — 查看更新内容…」', wnAuto.versionBtn.trim());
+    await screenshot('ui-smoke-01b-whats-new.png');
+    await click('#btn-whatsnew-ack');
+    await waitFor(`!document.querySelector('#btn-whatsnew-ack')`, '点击「知道了，开始使用」关闭更新说明弹窗', 8000);
+    const wnAfterAck = await evaluate(`window.cv.invoke('whatsNew:state', 'zh-CN')`);
+    check(wnAfterAck.lastSeenWhatsNewVersion === '1.2.0' && wnAfterAck.shouldShow === false, '点击确认后持久化 lastSeenWhatsNewVersion=1.2.0，下次不再自动弹出', JSON.stringify({ lastSeen: wnAfterAck.lastSeenWhatsNewVersion, shouldShow: wnAfterAck.shouldShow }));
+    await click('#version-label');
+    await waitFor(`!!document.querySelector('#btn-whatsnew-ack')`, '点击侧边栏底部版本号可随时重新打开更新说明弹窗', 8000);
+    await click('#btn-whatsnew-close');
+    await waitFor(`!document.querySelector('#btn-whatsnew-ack')`, '关闭重新打开的更新说明弹窗', 8000);
+    check(true, '侧边栏版本按钮重开与关闭更新说明弹窗正常');
+
     // ============================================================ 2. settings / in-app updater / add folder
     console.log('\n── 2. 应用内自动检查更新推送、下载校验、设置页添加目录');
-    const autoBadge = await waitFor(`(() => { const el = document.querySelector('#nav-update-badge'); return (el && !el.classList.contains('hidden') && /1\\.2\\.0/.test(el.textContent)) ? el.textContent.trim() : null; })()`, '启动自动静默检查推送新版红点/角标', 12000);
+    const autoBadge = await waitFor(`(() => { const el = document.querySelector('#nav-update-badge'); return (el && !el.classList.contains('hidden') && /1\\.3\\.0/.test(el.textContent)) ? el.textContent.trim() : null; })()`, '启动自动静默检查推送新版红点/角标', 12000);
     const updaterInitState = await evaluate(`window.cv.invoke('updater:getState')`);
     evidence.updaterAutoCheck = { badge: autoBadge, status: updaterInitState.status, latestVersion: updaterInitState.latestVersion, expectedSha256: updaterInitState.expectedSha256, requests: updateRequests.slice() };
-    check(autoBadge.includes('1.2.0') && updaterInitState.status === 'available' && updaterInitState.latestVersion === '1.2.0', '启动后自动静默检查更新并推送侧边栏新版角标', `badge=${autoBadge} status=${updaterInitState.status}`);
+    check(autoBadge.includes('1.3.0') && updaterInitState.status === 'available' && updaterInitState.latestVersion === '1.3.0', '启动后自动静默检查更新并推送侧边栏新版角标', `badge=${autoBadge} status=${updaterInitState.status}`);
     check(updateRequests.some((r) => r.url === '/repos/Mollys819/CineVault/releases/latest' && r.ua === 'CineVault-Updater'), '向 CINEVAULT_UPDATE_URL 发起合规请求（User-Agent: CineVault-Updater）', JSON.stringify(updateRequests[0]));
 
     await click('#nav-update-badge');
     await waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && !!document.querySelector('#settings-update-card')`, '点击新版角标跳转到设置页软件更新卡片');
     const updateCard0 = await evaluate(`({ cardText: document.querySelector('#settings-update-card').innerText.replace(/\\s+/g, ' '), notes: (document.querySelector('#updater-release-notes') || {}).innerText || '', autoChk: Boolean((document.querySelector('#updater-auto-check') || {}).checked), hasMirror: !!document.querySelector('#updater-mirror-input'), hasDownload: !!document.querySelector('#btn-updater-download') })`);
-    check(updateCard0.cardText.includes('v1.1.0') && updateCard0.cardText.includes('v1.2.0') && updateCard0.notes.includes('应用内推送提醒与一键直连更新') && updateCard0.autoChk === true && updateCard0.hasMirror && updateCard0.hasDownload, '设置页「软件更新」卡片展示当前版本 v1.1.0、新版 v1.2.0、更新日志、自动检查开关、镜像输入与下载按钮', updateCard0.notes.slice(0, 80));
+    check(updateCard0.cardText.includes('v1.2.0') && updateCard0.cardText.includes('v1.3.0') && updateCard0.notes.includes('应用内推送提醒与一键直连更新') && updateCard0.autoChk === true && updateCard0.hasMirror && updateCard0.hasDownload, '设置页「软件更新」卡片展示当前版本 v1.2.0、新版 v1.3.0、更新日志、自动检查开关、镜像输入与下载按钮', updateCard0.notes.slice(0, 80));
 
     // Mirror save + clear
     await evaluate(`(() => { const inp = document.querySelector('#updater-mirror-input'); inp.value = 'https://gh-proxy.com'; return true; })()`);
@@ -441,8 +458,8 @@ class CDP {
     evidence.preview = preview;
     check(preview.src === `cinevault://asset/video/${idA}` && preview.error === null, '预览 <video> 使用 cinevault://asset/video/<id> 且无解码错误', `${preview.src}`);
     check(preview.videoWidth === 320 && preview.videoHeight === 180 && preview.duration > 67 && preview.duration < 69, '内置内核解码 MP4/H.264 成功（320×180，≈68s）', `${preview.videoWidth}x${preview.videoHeight} dur=${preview.duration} readyState=${preview.readyState}`);
-    check(preview.tracks >= 1 && preview.trackLabel === '中文字幕' && preview.errHidden === true, 'WebVTT 字幕轨已挂载（中文字幕）', `tracks=${preview.tracks} mode=${preview.trackMode}`);
-    check(preview.head.includes('中文字幕轨'), '预览标题说明已加载当前字幕', preview.head.slice(0, 80));
+    check(preview.tracks >= 1 && (preview.trackLabel === 'CineVault Target' || preview.trackLabel === '中文字幕') && preview.trackMode === 'showing' && preview.errHidden === true, 'WebVTT 字幕轨已挂载且仅启用 CineVault 目标语言轨', `tracks=${preview.tracks} label=${preview.trackLabel} mode=${preview.trackMode}`);
+    check(preview.head.includes('目标语言字幕轨') || preview.head.includes('中文字幕轨'), '预览标题说明已加载当前字幕并禁用非目标内置字幕轨', preview.head.slice(0, 80));
     const rangeRes = await evaluate(`(async () => { const r = await fetch('cinevault://asset/video/${idA}', { headers: { Range: 'bytes=0-1023' } }); const b = await r.arrayBuffer(); const out = { status: r.status, len: b.byteLength, cr: r.headers.get('content-range'), ar: r.headers.get('accept-ranges'), ct: r.headers.get('content-type') }; const r2 = await fetch('cinevault://asset/video/${idA}', { headers: { Range: 'bytes=99000000-' } }); out.badStatus = r2.status; out.badCr = r2.headers.get('content-range'); return out; })()`);
     evidence.videoRange = rangeRes;
     const totalBytes = fs.statSync(A_PATH).size;
@@ -579,8 +596,24 @@ class CDP {
     await click('[data-settings-action="clear-assrt"]');
     await waitFor(`(async () => (await window.cv.invoke('config:get')).assrtTokenSet === false)()`, 'ASSRT Token 已清除', 8000);
     check(true, 'ASSRT Token 清除成功');
-    const settingsInfo = await evaluate(`({ text: document.querySelector('#settings-root').innerText, pw: document.querySelector('#tmdb-key-input').type })`);
+    const settingsInfo = await evaluate(`({ text: document.querySelector('#settings-root').innerText, pw: document.querySelector('#tmdb-key-input').type, hasWhatsNewBtn: !!document.querySelector('#btn-settings-whats-new'), hasUiLang: !!document.querySelector('#settings-ui-lang'), hasPresetGlobal: !!document.querySelector('#btn-preset-global') })`);
     check(settingsInfo.text.includes('45.8.2') || settingsInfo.text.includes('ffmpeg'), '设置页显示运行环境信息', settingsInfo.text.split('\n').filter((l) => /Electron|ffmpeg/i.test(l)).slice(0, 2).join(' / '));
+    check(settingsInfo.hasWhatsNewBtn && settingsInfo.hasUiLang && settingsInfo.hasPresetGlobal && settingsInfo.text.includes('CC BY-NC 4.0') && settingsInfo.text.includes('CC BY-SA'), '设置页展示 v1.2.0 语言配置、地区预设、合规声明（TMDB / OMDb CC BY-NC 4.0 / TVmaze CC BY-SA）与查看更新说明入口');
+
+    // v1.2.0 live i18n switch (zh-CN -> en -> zh-CN) + region preset switch (cn -> global -> cn)
+    await evaluate(`(() => { const s = document.querySelector('#settings-ui-lang'); s.value = 'en'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    const enCheck = await waitFor(`(() => document.documentElement.lang === 'en' ? { lang: document.documentElement.lang, navLib: document.querySelector('#nav-library').innerText.trim() } : null)()`, '界面语言实时切换为 English', 8000);
+    check(enCheck.lang === 'en', 'i18n 实时切换 English 生效并同步 <html lang="en">', JSON.stringify(enCheck));
+    await evaluate(`(() => { const s = document.querySelector('#settings-ui-lang'); s.value = 'zh-CN'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await waitFor(`document.documentElement.lang === 'zh-CN'`, '界面语言切回简体中文', 8000);
+
+    await click('#btn-preset-global');
+    const globalCfg = await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); return (c.providers && c.providers.regionPreset === 'global' && c.providers.metadataOrder[0] === 'tmdb') ? c.providers : null; })()`, '地区预设切换为海外推荐（Global）', 8000);
+    check(globalCfg.regionPreset === 'global' && globalCfg.metadataOrder[0] === 'tmdb' && globalCfg.subtitleOrder[0] === 'opensubtitles', '可插拔数据源：一键切换海外推荐预设（TMDB / OpenSubtitles 优先）');
+    await click('#btn-preset-cn');
+    await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); return (c.providers && c.providers.regionPreset === 'cn' && c.providers.metadataOrder[0] === 'douban') ? true : null; })()`, '地区预设切回中国大陆推荐（CN）', 8000);
+    check(true, '可插拔数据源：切回中国大陆推荐预设（豆瓣 / 迅雷字幕优先）');
+
     await screenshot('ui-smoke-09-settings.png');
     await click('#nav-library');
     await waitFor(`!document.querySelector('#view-library').classList.contains('hidden')`, '返回海报墙');

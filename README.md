@@ -3,6 +3,25 @@
 本地 / 外接硬盘电影库的桌面管家：多级智能扫盘、海报墙、免代理刮削（豆瓣 + IMDb 兜底）、中文字幕自动匹配、音轨-字幕自动对轴、一键全流程与可选的 AI 智能助手。
 基于 **Electron 45.8.2**（纯 JavaScript，无任何 C++ 原生模块），支持 **macOS (Apple Silicon)** 与 **Windows x64**。
 
+## v1.2.0 新特性
+
+- **错误语言内置/外挂字幕全识别与“无死角覆盖”**：
+  - 全轨探测 MKV/MP4 内置字幕（语言、标题、default/forced、文本/位图轨）并自动完成 `subProbeVersion=2` 缓存迁移；同目录外挂字幕结合文件名标签与正文采样判定语种，绝不把只有错误语言内置/外挂字幕的影片误判为“已有字幕”跳过。
+  - **播放器零漏字覆盖**：内置 HTML5 预览强制关闭所有非 CineVault 轨道仅显示目标轨道；外部播放器自动注入覆盖参数（`mpv`: `--sid=auto --secondary-sid=no --sub-file=...`、`IINA`: `--sub=... --mpv-secondary-sid=no`、`VLC`: `--sub-file=...`、`PotPlayer`: `/sub=...`）。
+  - **`.default` 优先命名与非破坏停用**：存在错误语言默认内置轨时，外挂目标字幕自动采用 `.<lang>.default.<ext>`（如 `.zh.default.srt`）；支持一键将非目标外挂备份停用为 `.disabled.bak`（绝不删除原文件）。
+  - **硬字幕不透明黑底遮罩模式**：一键生成 `BorderStyle=3`、`BackColour=&H00000000`、`Outline=16`、带 `\h\h` 边缘填充的 ASS 遮罩字幕，并同步内置预览纯黑遮罩样式，彻底遮盖烧录在画面里的不可关闭硬字幕。
+  - **离线繁转简 & 带安全护栏的无损容器重封装**：支持一键提取内置繁体文本轨并离线转简体，或直接将外挂繁体转为简体；支持 `ffmpeg -c copy` 无损移除错误内置轨或封装为唯一默认目标语言轨（只读卷、磁盘余量 `>= 1.15×片长体积+200MB`、杜比视界与 `.ts/.m2ts/.rmvb` 容器均设安全拦截，原片自动备份为 `.orig_video.bak` 并支持一键还原）。
+- **多语言国际化（i18n）与三语配置**：
+  - 完整支持 **简体中文 / 繁體中文 / English** 全界面实时切换；界面语言（`uiLang`）、刮削元数据语言（`metaLang`）与目标字幕语言（`subtitleLang`）三项独立配置并自动联动刮削与字幕评分排序。
+- **开放可插拔海报源与字幕源（含国内 / 海外推荐预设）**：
+  - 元数据源：`豆瓣`、`IMDb`、`TVmaze`（20 req/10s 限速）、`OMDb`、`TMDB`；字幕源：`迅雷`、`射手网 ASSRT`、`Subdl`、`OpenSubtitles REST v1`、`SubSource`。
+  - 提供「中国大陆直连推荐（cn）」与「海外 / 国际推荐（global）」一键预设，支持独立开关、优先级排序、本机 BYOK API Key（绝不回显明文）、连通性测试与 8~15s 超时及 3 次失败自动熔断降级。
+  - 设置页内含 TMDB、OMDb（CC BY-NC 4.0）与 TVmaze（CC BY-SA）数据来源合规署名。
+- **冷门外语片兜底：内置文本轨提取 + AI 保留时间轴翻译**：
+  - 支持无损提取内置文本字幕轨或开启外语字幕兜底搜索，按 20~30 条分批携带上文译文与影片简介交由 AI 翻译为纯目标语言或双语，严格校验 100% 条数与毫秒级时间轴零漂移（异常自动二分重试），并对 PGS/VobSub 位图轨给出明确替代指引。
+- **启动更新内容说明（What's New）弹窗与常驻版本入口**：
+  - 首次安装或升级到新版本后自动弹出结构化更新说明（含简体/繁体/英文三语、当前版本亮点卡片与可折叠历史版本）；仅在用户点击 **「知道了，开始使用」** 或显式关闭后写入 `lastSeenWhatsNewVersion`，并支持 **「每次启动都显示更新说明」**、一键检查线上新版本，以及左下角 **`CineVault v1.2.0 — 查看更新内容…`** 与设置页常驻重开入口。
+
 ## 功能一览
 
 - **多级智能扫描**（默认开启「智能优先电影目录」）：第 1 级浅层（所选目录自身 + 1～2 层，忽略隐藏目录及 `System Volume Information / $RECYCLE.BIN / Windows / Program Files / Library / Applications / node_modules`）查找名为 `电影` 的目录（也识别 `Movies` / `Movie` / `Films` / `影视`，精确同名优先）。找到后**默认只扫描该电影目录**，并在界面提示条告知「检测到「电影」目录，本次仅扫描该目录（共 N 部）」，可一键切换「全盘扫描」；每个目录可单独配置 `scanMode: 'smart' | 'full'`。第 2 级：浅层未找到才逐层递归扫描整个目录，并自动跳过相机/手机媒体目录（`DCIM`、`Blackmagic cam`、`Camera`、`Screenshots`、`ScreenRecording`、`vivo x80` 等）与流水号文件名（`A123_20250101_C001`、`DSC01234`、`IMG_0001`、`VID_2025…`、`lv_0_…` 等，标记为疑似相机片段，不再向豆瓣发无效请求）。递归识别 `.mp4 .mkv .avi .mov .wmv .flv .ts .m2ts .webm .rmvb`，忽略 `< 50MB` 小文件与 SAMPLE / trailer / extras 目录；支持增量跳过、暂停/继续与 `scan-job.json` 断点续传。
@@ -102,8 +121,8 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   CSC_IDENTITY_AUTO_DISCOVERY=false \
   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
   ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ \
-  npm run dist:mac        # dist/CineVault-1.1.0-mac-arm64.dmg（及 .zip）
-npm run dist:win          # dist/CineVault-1.1.0-win-x64.zip 与 CineVault-1.1.0-win-x64-portable.exe
+  npm run dist:mac        # dist/CineVault-1.2.0-mac-arm64.dmg（及 .zip）
+npm run dist:win          # dist/CineVault-1.2.0-win-x64.zip 与 CineVault-1.2.0-win-x64-portable.exe
 npm run checksums         # 扫描 dist/ 当前版本正式产物并生成 dist/SHA256SUMS.txt（发布 Release 时一并上传）
 ```
 
