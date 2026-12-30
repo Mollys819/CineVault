@@ -9,9 +9,109 @@ const { compareSemver } = require('./updater');
 
 const RELEASE_NOTES = [
   {
+    version: '1.3.0',
+    date: '2026-12-30',
+    latest: true,
+    locales: {
+      'zh-CN': {
+        headline: 'CineVault v1.3.0 更新内容',
+        subtitle: '界面全面去重减负、外部播放器可靠唤起、内置预览字幕防重叠开关、无标签内嵌中字抽样识别与剧集自动分组合集。',
+        highlights: [
+          {
+            icon: '✨',
+            title: '界面全面去重减负与渐进式信息层次',
+            summary: '精简侧栏与顶栏重复操作按钮，移除冗余统计条，将次级筛选与高级诊断折叠收纳至抽屉与详情折叠区，弹窗与通知层次更清晰聚焦。',
+          },
+          {
+            icon: '▶️',
+            title: '外部播放器可靠唤起与自定义路径配置',
+            summary: '扩展 macOS / Windows 多播放器探测范围，新增启动 300ms 存活检测与多候选自动回退，最终以系统默认关联（shell.openPath）兜底，并支持在设置页直接指定自定义播放器路径。',
+          },
+          {
+            icon: '💬',
+            title: '内置预览字幕彻底开关与硬字幕防重叠',
+            summary: '预览页支持在关闭字幕、外置字幕与内嵌文本字幕间随时切换且彻底禁用不弹回；提供底部不透明黑底遮罩（含加高模式）与顶部避让显示，轻松避开画面硬字幕。',
+          },
+          {
+            icon: '🔍',
+            title: '内嵌中文字幕抽样识别与优先匹配',
+            summary: '升级媒体探测至 SUB_PROBE_VERSION = 3，对 und / chi / zh 等无标签或模糊内嵌文本轨进行正文抽样识别，并在存在目标内嵌轨时自动解除错配/非目标外挂字幕遮蔽。',
+          },
+          {
+            icon: '📺',
+            title: '剧集自动分组、合集卡片与分季选集弹窗',
+            summary: '智能识别单季/多季剧集命名且不误伤电影标题中的数字；海报墙自动聚合成剧集合集卡片，点击可按季浏览选集列表，并支持 TMDB TV 重匹配全集元数据一键同步。',
+          },
+        ],
+      },
+      'zh-TW': {
+        headline: 'CineVault v1.3.0 更新內容',
+        subtitle: '介面全面去重減負、外部播放器可靠喚起、內建預覽字幕防重疊開關、無標籤內嵌中字抽樣辨識與劇集自動分組合集。',
+        highlights: [
+          {
+            icon: '✨',
+            title: '介面全面去重減負與漸進式資訊層次',
+            summary: '精簡側欄與頂欄重複操作按鈕，移除冗餘統計列，將次級篩選與進階診斷折疊收納至抽屜與詳情折疊區，彈窗與通知層次更清晰聚焦。',
+          },
+          {
+            icon: '▶️',
+            title: '外部播放器可靠喚起與自訂路徑設定',
+            summary: '擴充 macOS / Windows 多款播放器偵測範圍，新增啟動 300ms 存活檢測與多候選自動回退，最終以系統預設關聯（shell.openPath）兜底，並支援於設定頁直接指定自訂播放器路徑。',
+          },
+          {
+            icon: '💬',
+            title: '內建預覽字幕徹底開關與硬字幕防重疊',
+            summary: '預覽頁支援在關閉字幕、外掛字幕與內嵌文字字幕間隨時切換且徹底停用不回彈；提供底部不透明黑底遮罩（含加高模式）與頂部避讓顯示，輕鬆避開畫面硬字幕。',
+          },
+          {
+            icon: '🔍',
+            title: '內嵌中文字幕抽樣辨識與優先匹配',
+            summary: '升級媒體探測至 SUB_PROBE_VERSION = 3，針對 und / chi / zh 等無標籤或模糊內嵌文字軌進行內文抽樣辨識，並在具備目標內嵌軌時自動解除錯配／非目標外掛字幕遮蔽。',
+          },
+          {
+            icon: '📺',
+            title: '劇集自動分組、合集卡片與分季選集彈窗',
+            summary: '智慧辨識單季／多季劇集命名且不誤傷電影標題中的數字；海報牆自動聚合成劇集合集卡片，點擊可按季瀏覽選集清單，並支援 TMDB TV 重新匹配全集資料一鍵同步。',
+          },
+        ],
+      },
+      en: {
+        headline: "What's New in CineVault v1.3.0",
+        subtitle: 'Decluttered progressive UI, reliable external player launching, anti-overlap preview subtitle controls, embedded Chinese text sampling, and automatic TV series grouping.',
+        highlights: [
+          {
+            icon: '✨',
+            title: 'Decluttered UI & Progressive Disclosure',
+            summary: 'Removed duplicated sidebar/topbar buttons and redundant stat bars, folded secondary filters and advanced diagnostics into clean drawers, and refined modal & toast layering.',
+          },
+          {
+            icon: '▶️',
+            title: 'Reliable External Player Launch & Custom Path',
+            summary: 'Expanded macOS/Windows player discovery with 300ms liveness verification, automatic candidate fallback, shell.openPath safety net, and a dedicated custom player path picker in Settings.',
+          },
+          {
+            icon: '💬',
+            title: 'Preview Subtitle Off/External/Embedded Switch & Anti-Overlap',
+            summary: 'Switch freely between off, external, and embedded subtitles without snap-back; toggle bottom opaque black-box masking (with tall mode) or top-avoid placement to stay clear of hardcoded subs.',
+          },
+          {
+            icon: '🔍',
+            title: 'Embedded Chinese Sampling & Priority Matching',
+            summary: 'Upgraded media probing to SUB_PROBE_VERSION = 3 to sample und/chi/zh embedded text tracks directly and automatically clear mismatched or wrong-language external subtitles masking a valid embedded track.',
+          },
+          {
+            icon: '📺',
+            title: 'Automatic TV Series Grouping & Episode Picker',
+            summary: 'Accurately parses single- and multi-season episodes without misclassifying numbers in movie titles, groups episodes into poster-wall series cards with a season/episode modal, and syncs TMDB TV rematches across all episodes.',
+          },
+        ],
+      },
+    },
+  },
+  {
     version: '1.2.0',
     date: '2026-12-29',
-    latest: true,
+    latest: false,
     locales: {
       'zh-CN': {
         headline: 'CineVault v1.2.0 更新内容',
@@ -173,7 +273,7 @@ function getReleaseNotes(lang = 'zh-CN') {
  * Returns true if:
  *  - alwaysShowWhatsNew === true, OR
  *  - lastSeenWhatsNewVersion is empty / invalid, OR
- *  - compareSemver(currentVersion, lastSeenWhatsNewVersion) > 0 (e.g. 1.1.0 -> 1.2.0).
+ *  - compareSemver(currentVersion, lastSeenWhatsNewVersion) > 0 (e.g. 1.2.0 -> 1.3.0).
  */
 function shouldShowWhatsNew(currentVersionOrOpts, config = {}) {
   let cur;

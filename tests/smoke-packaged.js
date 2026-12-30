@@ -13,7 +13,7 @@ const path = require('node:path');
 const http = require('node:http');
 const net = require('node:net');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(__dirname, 'output');
 const { parseSubtitle } = require('../src/core/subtitle-codec');
@@ -169,7 +169,7 @@ class CDP {
 
   // Local mock GitHub Releases server to exercise startup silent auto-check, badge/toast push, and in-app download + SHA-256 verification.
   const updatePort = await freePort();
-  const mockUpdatePayload = Buffer.concat([Buffer.from('PK\x03\x04CINEVAULT-SMOKE-UPDATE-1.3.0'), crypto.randomBytes(64 * 1024)]);
+  const mockUpdatePayload = Buffer.concat([Buffer.from('PK\x03\x04CINEVAULT-SMOKE-UPDATE-1.4.0'), crypto.randomBytes(64 * 1024)]);
   const mockUpdateSha = crypto.createHash('sha256').update(mockUpdatePayload).digest('hex');
   const updateRequests = [];
   const updateServer = http.createServer((req, res) => {
@@ -177,16 +177,16 @@ class CDP {
     if (req.url === '/repos/Mollys819/CineVault/releases/latest') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        tag_name: 'v1.3.0',
-        name: 'CineVault v1.3.0',
-        body: '## v1.3.0 更新亮点\n- 应用内推送提醒与一键直连更新\n- SHA-256 完整性校验与签名保护',
-        html_url: 'https://github.com/Mollys819/CineVault/releases/tag/v1.3.0',
-        published_at: '2026-12-29T00:00:00Z',
+        tag_name: 'v1.4.0',
+        name: 'CineVault v1.4.0',
+        body: '## v1.4.0 更新亮点\n- 应用内推送提醒与一键直连更新\n- SHA-256 完整性校验与签名保护',
+        html_url: 'https://github.com/Mollys819/CineVault/releases/tag/v1.4.0',
+        published_at: '2026-12-30T00:00:00Z',
         assets: [
           {
-            name: 'CineVault-1.3.0-mac-arm64.zip',
+            name: 'CineVault-1.4.0-mac-arm64.zip',
             size: mockUpdatePayload.length,
-            browser_download_url: `http://127.0.0.1:${updatePort}/download/CineVault-1.3.0-mac-arm64.zip`,
+            browser_download_url: `http://127.0.0.1:${updatePort}/download/CineVault-1.4.0-mac-arm64.zip`,
           },
           {
             name: 'SHA256SUMS.txt',
@@ -199,10 +199,10 @@ class CDP {
     }
     if (req.url === '/download/SHA256SUMS.txt') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end(`${mockUpdateSha}  CineVault-1.3.0-mac-arm64.zip\n`);
+      res.end(`${mockUpdateSha}  CineVault-1.4.0-mac-arm64.zip\n`);
       return;
     }
-    if (req.url === '/download/CineVault-1.3.0-mac-arm64.zip') {
+    if (req.url === '/download/CineVault-1.4.0-mac-arm64.zip') {
       res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': String(mockUpdatePayload.length) });
       res.end(mockUpdatePayload);
       return;
@@ -283,7 +283,7 @@ class CDP {
     };
     await cdp.send('Runtime.enable'); await cdp.send('Log.enable'); await cdp.send('Page.enable');
     await cdp.send('Page.reload', { ignoreCache: true });
-    await waitFor(`Boolean(window.cv && document.querySelector('#poster-grid') && document.querySelector('#version-label') && /1\\.2\\.0/.test(document.querySelector('#version-label').textContent))`, '页面初始化完成', 20000);
+    await waitFor(`Boolean(window.cv && document.querySelector('#poster-grid') && document.querySelector('#version-label') && /1\\.3\\.0/.test(document.querySelector('#version-label').textContent))`, '页面初始化完成', 20000);
 
     // ============================================================ 1. boot / preload / packaged info
     console.log('\n── 1. 打包应用启动、preload 桥、打包信息');
@@ -296,7 +296,7 @@ class CDP {
     const info = await evaluate(`window.cv.invoke('app:info')`);
     evidence.info = info;
     check(info.packaged === true, 'app.isPackaged = true（运行的是打包后的应用）');
-    check(info.name === '影库管家 CineVault' && String(info.version) === '1.2.0', '应用名与版本', `${info.name} ${info.version}`);
+    check(info.name === '影库管家 CineVault' && String(info.version) === '1.3.0', '应用名与版本', `${info.name} ${info.version}`);
     check(info.arch === 'arm64' && info.electron === '45.8.2', 'Electron 45.8.2 / arm64', `electron=${info.electron} chrome=${info.chrome} node=${info.node} arch=${info.arch}`);
     check(typeof info.ffmpegPath === 'string' && info.ffmpegPath === path.join(APP, 'Contents', 'Resources', 'bin', 'mac-arm64', 'ffmpeg'), '打包后从 resources/bin/mac-arm64/ffmpeg 定位 ffmpeg', info.ffmpegPath);
     check(info.ffmpegPath.startsWith(APP), 'ffmpeg 路径位于 .app 包内（非系统/仓库路径）');
@@ -304,27 +304,27 @@ class CDP {
     check(String(info.dataDir).startsWith(dataDir), '数据目录受 CINEVAULT_DATA_DIR 隔离', info.dataDir);
     const initUi = await evaluate(`({ cards: document.querySelectorAll('#poster-grid .movie-card').length, emptyHidden: document.querySelector('#empty-state').classList.contains('hidden'), emptyText: document.querySelector('#empty-state').innerText, tabs: Array.from(document.querySelectorAll('#status-tabs .tab')).map(t => t.innerText.replace(/\\s+/g, ' ').trim()), navCount: document.querySelector('#nav-count').innerText, dockHidden: document.querySelector('#queue-dock').classList.contains('hidden'), title: document.title, csp: document.querySelector('meta[http-equiv="Content-Security-Policy"]').content })`);
     check(initUi.cards === 0 && !initUi.emptyHidden && initUi.emptyText.includes('影库还是空的'), '空片库显示中文空态引导', initUi.emptyText.split('\n')[0]);
-    const v2Toolbar = await evaluate(`({ pipelineBtn: document.querySelector('#btn-pipeline').innerText.trim(), scrapeBtn: document.querySelector('#btn-scrape').innerText.trim(), alignBtn: document.querySelector('#btn-top-align').innerText.trim(), clearBtn: document.querySelector('#btn-clear-library').innerText.trim(), navAi: document.querySelector('#nav-ai').innerText.replace(/\\s+/g, ' ').trim(), hasAiPanel: !!document.querySelector('#ai-panel') })`);
-    check(v2Toolbar.pipelineBtn.includes('一键扫描并匹配海报字幕') && v2Toolbar.scrapeBtn.includes('补全海报资料') && v2Toolbar.alignBtn.includes('一键校准字幕') && v2Toolbar.clearBtn.includes('一键清空片库'), 'V2 工具栏按钮：一键扫描并匹配海报字幕 / 补全海报资料 / 一键校准字幕 / 一键清空片库', `${v2Toolbar.pipelineBtn} | ${v2Toolbar.scrapeBtn} | ${v2Toolbar.alignBtn} | ${v2Toolbar.clearBtn}`);
+    const v2Toolbar = await evaluate(`({ pipelineBtn: document.querySelector('#btn-pipeline').innerText.trim(), scrapeBtn: document.querySelector('#btn-scrape').innerText.trim(), alignBtn: document.querySelector('#btn-top-align').innerText.trim(), moreBtn: document.querySelector('#btn-top-more').innerText.trim(), clearInMore: document.querySelector('#btn-top-clear').textContent.trim(), navAi: document.querySelector('#nav-ai').innerText.replace(/\\s+/g, ' ').trim(), hasAiPanel: !!document.querySelector('#ai-panel') })`);
+    check(v2Toolbar.pipelineBtn.includes('一键整理片库') && v2Toolbar.scrapeBtn.includes('补全海报资料') && v2Toolbar.alignBtn.includes('一键校准字幕') && v2Toolbar.moreBtn.includes('更多') && v2Toolbar.clearInMore.includes('清空片库'), 'V1.3 去重后工具栏按钮：一键整理片库 / 补全海报资料 / 一键校准字幕 / 更多（含清空片库）', `${v2Toolbar.pipelineBtn} | ${v2Toolbar.scrapeBtn} | ${v2Toolbar.alignBtn} | ${v2Toolbar.moreBtn}`);
     check(v2Toolbar.navAi.includes('AI 智能助手') && v2Toolbar.hasAiPanel, '侧边栏「🤖 AI 智能助手」导航与面板容器存在', `${v2Toolbar.navAi} | panel=${v2Toolbar.hasAiPanel}`);
     const initAlignMode = await evaluate(`({ select: (document.querySelector('#pipeline-mode-select') || {}).value, opts: Array.from(document.querySelectorAll('#pipeline-mode-select option')).map(o => o.value) })`);
-    check(initAlignMode.select === 'standard' && initAlignMode.opts.join(',') === 'standard,subtitle-only', '侧边栏字幕处理模式选择器存在且默认 standard', JSON.stringify(initAlignMode));
+    check(initAlignMode.select === 'standard' && initAlignMode.opts.join(',') === 'standard,subtitle-only', '「更多 ▾」菜单内字幕处理模式选择器存在且默认 standard', JSON.stringify(initAlignMode));
     check(initUi.title.includes('影库管家') && initUi.tabs.length === 8, '标题与 8 个筛选标签渲染（含 🔵 已配字幕）', initUi.tabs.join(' | '));
     check(initUi.navCount === '0' && initUi.dockHidden === true, '侧边栏计数 0、队列浮窗默认隐藏');
     check(/script-src 'self'/.test(initUi.csp) && /default-src 'self'/.test(initUi.csp), 'CSP 生效（无内联脚本、默认 self）');
     await screenshot('ui-smoke-01-empty.png');
 
-    // ============================================================ 1b. v1.2.0 What's New startup modal & version footer entry
+    // ============================================================ 1b. v1.3.0 What's New startup modal & version footer entry
     console.log('\n── 1b. 启动自动弹出「更新内容说明（What\'s New）」弹窗与侧边栏版本重开入口');
-    const wnAuto = await waitFor(`(() => { const m = document.querySelector('#modal-root .whatsnew-modal, #btn-whatsnew-ack'); if (!m) return null; const root = document.querySelector('#modal-root'); const histDetails = root.querySelector('details'); if (histDetails && !histDetails.open) histDetails.open = true; return { text: root.innerText.replace(/\\s+/g, ' '), hasDetails: !!histDetails, hasAck: !!document.querySelector('#btn-whatsnew-ack'), hasChk: !!document.querySelector('#wn-always-show'), hasOnline: !!document.querySelector('#btn-whatsnew-check-online'), versionBtn: (document.querySelector('#version-label') || {}).innerText || '' }; })()`, '首次启动自动弹出 v1.2.0 更新说明弹窗', 10000);
+    const wnAuto = await waitFor(`(() => { const m = document.querySelector('#modal-root .whatsnew-modal, #btn-whatsnew-ack'); if (!m) return null; const root = document.querySelector('#modal-root'); const histDetails = root.querySelector('details'); if (histDetails && !histDetails.open) histDetails.open = true; return { text: root.innerText.replace(/\\s+/g, ' '), hasDetails: !!histDetails, hasAck: !!document.querySelector('#btn-whatsnew-ack'), hasChk: !!document.querySelector('#wn-always-show'), hasOnline: !!document.querySelector('#btn-whatsnew-check-online'), versionBtn: (document.querySelector('#version-label') || {}).innerText || '' }; })()`, '首次启动自动弹出 v1.3.0 更新说明弹窗', 10000);
     evidence.whatsNewStartup = { hasAck: wnAuto.hasAck, hasChk: wnAuto.hasChk, hasOnline: wnAuto.hasOnline, hasDetails: wnAuto.hasDetails, versionBtn: wnAuto.versionBtn.trim(), preview: wnAuto.text.slice(0, 160) };
-    check(wnAuto.hasAck && wnAuto.hasChk && wnAuto.hasOnline && wnAuto.hasDetails && wnAuto.text.includes('1.2.0') && wnAuto.text.includes('1.1.0') && wnAuto.text.includes('1.0.0'), '首次启动自动弹出 v1.2.0 更新说明（含本次更新卡片、历史版本折叠、每次启动开关、主确认按钮）', wnAuto.versionBtn.trim());
-    check(wnAuto.versionBtn.includes('CineVault v1.2.0') && wnAuto.versionBtn.includes('查看更新内容'), '侧边栏底部常驻版本入口显示「CineVault v1.2.0 — 查看更新内容…」', wnAuto.versionBtn.trim());
+    check(wnAuto.hasAck && wnAuto.hasChk && wnAuto.hasOnline && wnAuto.hasDetails && wnAuto.text.includes('1.3.0') && wnAuto.text.includes('1.2.0') && wnAuto.text.includes('1.1.0') && wnAuto.text.includes('1.0.0'), '首次启动自动弹出 v1.3.0 更新说明（含本次更新卡片、历史版本折叠、每次启动开关、主确认按钮）', wnAuto.versionBtn.trim());
+    check(wnAuto.versionBtn.includes('CineVault v1.3.0') && wnAuto.versionBtn.includes('查看更新内容'), '侧边栏底部常驻版本入口显示「CineVault v1.3.0 — 查看更新内容…」', wnAuto.versionBtn.trim());
     await screenshot('ui-smoke-01b-whats-new.png');
     await click('#btn-whatsnew-ack');
     await waitFor(`!document.querySelector('#btn-whatsnew-ack')`, '点击「知道了，开始使用」关闭更新说明弹窗', 8000);
     const wnAfterAck = await evaluate(`window.cv.invoke('whatsNew:state', 'zh-CN')`);
-    check(wnAfterAck.lastSeenWhatsNewVersion === '1.2.0' && wnAfterAck.shouldShow === false, '点击确认后持久化 lastSeenWhatsNewVersion=1.2.0，下次不再自动弹出', JSON.stringify({ lastSeen: wnAfterAck.lastSeenWhatsNewVersion, shouldShow: wnAfterAck.shouldShow }));
+    check(wnAfterAck.lastSeenWhatsNewVersion === '1.3.0' && wnAfterAck.shouldShow === false, '点击确认后持久化 lastSeenWhatsNewVersion=1.3.0，下次不再自动弹出', JSON.stringify({ lastSeen: wnAfterAck.lastSeenWhatsNewVersion, shouldShow: wnAfterAck.shouldShow }));
     await click('#version-label');
     await waitFor(`!!document.querySelector('#btn-whatsnew-ack')`, '点击侧边栏底部版本号可随时重新打开更新说明弹窗', 8000);
     await click('#btn-whatsnew-close');
@@ -333,16 +333,16 @@ class CDP {
 
     // ============================================================ 2. settings / in-app updater / add folder
     console.log('\n── 2. 应用内自动检查更新推送、下载校验、设置页添加目录');
-    const autoBadge = await waitFor(`(() => { const el = document.querySelector('#nav-update-badge'); return (el && !el.classList.contains('hidden') && /1\\.3\\.0/.test(el.textContent)) ? el.textContent.trim() : null; })()`, '启动自动静默检查推送新版红点/角标', 12000);
+    const autoBadge = await waitFor(`(() => { const el = document.querySelector('#nav-update-badge'); return (el && !el.classList.contains('hidden') && /1\\.4\\.0/.test(el.textContent)) ? el.textContent.trim() : null; })()`, '启动自动静默检查推送新版红点/角标', 12000);
     const updaterInitState = await evaluate(`window.cv.invoke('updater:getState')`);
     evidence.updaterAutoCheck = { badge: autoBadge, status: updaterInitState.status, latestVersion: updaterInitState.latestVersion, expectedSha256: updaterInitState.expectedSha256, requests: updateRequests.slice() };
-    check(autoBadge.includes('1.3.0') && updaterInitState.status === 'available' && updaterInitState.latestVersion === '1.3.0', '启动后自动静默检查更新并推送侧边栏新版角标', `badge=${autoBadge} status=${updaterInitState.status}`);
+    check(autoBadge.includes('1.4.0') && updaterInitState.status === 'available' && updaterInitState.latestVersion === '1.4.0', '启动后自动静默检查更新并推送侧边栏新版角标', `badge=${autoBadge} status=${updaterInitState.status}`);
     check(updateRequests.some((r) => r.url === '/repos/Mollys819/CineVault/releases/latest' && r.ua === 'CineVault-Updater'), '向 CINEVAULT_UPDATE_URL 发起合规请求（User-Agent: CineVault-Updater）', JSON.stringify(updateRequests[0]));
 
     await click('#nav-update-badge');
     await waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && !!document.querySelector('#settings-update-card')`, '点击新版角标跳转到设置页软件更新卡片');
     const updateCard0 = await evaluate(`({ cardText: document.querySelector('#settings-update-card').innerText.replace(/\\s+/g, ' '), notes: (document.querySelector('#updater-release-notes') || {}).innerText || '', autoChk: Boolean((document.querySelector('#updater-auto-check') || {}).checked), hasMirror: !!document.querySelector('#updater-mirror-input'), hasDownload: !!document.querySelector('#btn-updater-download') })`);
-    check(updateCard0.cardText.includes('v1.2.0') && updateCard0.cardText.includes('v1.3.0') && updateCard0.notes.includes('应用内推送提醒与一键直连更新') && updateCard0.autoChk === true && updateCard0.hasMirror && updateCard0.hasDownload, '设置页「软件更新」卡片展示当前版本 v1.2.0、新版 v1.3.0、更新日志、自动检查开关、镜像输入与下载按钮', updateCard0.notes.slice(0, 80));
+    check(updateCard0.cardText.includes('v1.3.0') && updateCard0.cardText.includes('v1.4.0') && updateCard0.notes.includes('应用内推送提醒与一键直连更新') && updateCard0.autoChk === true && updateCard0.hasMirror && updateCard0.hasDownload, '设置页「软件更新」卡片展示当前版本 v1.3.0、新版 v1.4.0、更新日志、自动检查开关、镜像输入与下载按钮', updateCard0.notes.slice(0, 80));
 
     // Mirror save + clear
     await evaluate(`(() => { const inp = document.querySelector('#updater-mirror-input'); inp.value = 'https://gh-proxy.com'; return true; })()`);
@@ -375,14 +375,15 @@ class CDP {
     await click('#btn-scan');
     await waitFor(`(async () => { const s = (await window.cv.invoke('jobs:getStatus')).scan; return s.status === 'done' ? s : null; })()`, '扫描任务完成', 40000);
     await waitFor(`document.querySelectorAll('#poster-grid .movie-card').length === 2`, '海报墙出现 2 张卡片', 10000);
-    const scanState = await evaluate(`(async () => { const movs = await window.cv.invoke('library:list'); const s = (await window.cv.invoke('jobs:getStatus')).scan; return { movies: movs, scan: s, cards: Array.from(document.querySelectorAll('#poster-grid .movie-card')).map(c => ({ id: c.dataset.id, title: c.querySelector('.card-title').innerText, status: c.querySelector('.poster-status').innerText, img: (c.querySelector('.poster img') || {}).src || '' })), navCount: document.querySelector('#nav-count').innerText, stats: document.querySelector('#stat-row').innerText.replace(/\\s+/g, ' ').trim(), tabs: Array.from(document.querySelectorAll('#status-tabs .tab')).map(t => t.innerText.replace(/\\s+/g, ' ').trim()) } })()`);
+    const scanState = await evaluate(`(async () => { const movs = await window.cv.invoke('library:list'); const s = (await window.cv.invoke('jobs:getStatus')).scan; return { movies: movs, scan: s, cards: Array.from(document.querySelectorAll('#poster-grid .movie-card')).map(c => ({ id: c.dataset.id, title: c.querySelector('.card-title').innerText, status: c.querySelector('.poster-status').innerText, img: (c.querySelector('.poster img') || {}).src || '' })), navCount: document.querySelector('#nav-count').innerText, stats: document.querySelector('#side-stats').innerText.replace(/\\s+/g, ' ').trim(), hasStatRow: !!document.querySelector('#stat-row'), dupBtns: ['#btn-scan-side', '#btn-scrape-side', '#btn-align-all', '#btn-clear-library', '#btn-top-pipeline'].filter(sel => !!document.querySelector(sel)), hasMoreBtn: !!document.querySelector('#btn-top-more'), hasFilterBtn: !!document.querySelector('#btn-toggle-filters'), filterDrawerHidden: document.querySelector('#filter-drawer').classList.contains('hidden'), tabs: Array.from(document.querySelectorAll('#status-tabs .tab')).map(t => t.innerText.replace(/\\s+/g, ' ').trim()) } })()`);
     evidence.afterScan = { scan: scanState.scan, cards: scanState.cards, movies: scanState.movies.map((m) => ({ id: m.id, filename: m.filename, cleanTitle: m.parsed.cleanTitle, year: m.parsed.year, durationSec: m.durationSec, subStatus: m.sub.status, subSource: m.sub.source, activePath: m.sub.activePath })) };
     check(scanState.scan.status === 'done' && scanState.scan.total === 2 && scanState.scan.processed === 2 && scanState.scan.added === 2, '扫描完成 2/2（added=2）', `total=${scanState.scan.total} added=${scanState.scan.added} skipped=${scanState.scan.skipped}`);
     check(scanState.movies.length === 2 && scanState.movies.every((m) => m.durationSec > 67.8 && m.durationSec < 68.2 && m.width === 320 && m.height === 180), '包内 ffmpeg 探测时长≈68s、320×180', scanState.movies.map((m) => `${m.durationSec}s/${m.width}x${m.height}/${m.videoCodec}`).join(', '));
     check(scanState.movies.every((m) => m.sub.status === 'unchecked' && m.sub.source === 'local'), '发现本地外挂字幕（⏳ 待检查）');
     check(scanState.cards.length === 2 && scanState.navCount === '2', '海报墙渲染 2 张卡片、侧边栏计数 2', scanState.cards.map((c) => c.title).join(' / '));
     check(scanState.cards.every((c) => c.status.includes('待检查')), '卡片状态角标 ⏳ 待检查', scanState.cards.map((c) => c.status).join(' / '));
-    check(scanState.stats.includes('2') && scanState.tabs.length === 8 && /^全部 2$/.test(scanState.tabs[0]), '统计条与筛选标签更新（「全部」计数=2）', scanState.stats.slice(0, 60) + ' | tabs: ' + scanState.tabs[0]);
+    check(scanState.stats.includes('2') && scanState.tabs.length === 8 && /^全部 2$/.test(scanState.tabs[0]), '侧栏概览与筛选标签更新（「全部」计数=2）', scanState.stats.slice(0, 60) + ' | tabs: ' + scanState.tabs[0]);
+    check(!scanState.hasStatRow && scanState.dupBtns.length === 0 && scanState.hasMoreBtn && scanState.hasFilterBtn && scanState.filterDrawerHidden, 'V1.3 界面去重生效：移除冗余 KPI 条与 5 组重复按钮，启用「更多 ▾」与折叠筛选抽屉', `dupBtns=${scanState.dupBtns.length} drawerHidden=${scanState.filterDrawerHidden}`);
     const scanNotice = await evaluate(`({ hidden: document.querySelector('#scan-notice').classList.contains('hidden'), text: document.querySelector('#scan-notice').innerText.replace(/\\s+/g, ' ').trim(), hasFullBtn: !!document.querySelector('#scan-notice [data-notice-action="full-scan"]') })`);
     evidence.scanNotice = scanNotice;
     check(scanState.scan.mode === 'smart' && scanState.scan.scanLevel === 1 && Array.isArray(scanState.scan.detectedMovieDirs) && scanState.scan.detectedMovieDirs.length === 1 && /电影$/.test(scanState.scan.detectedMovieDirs[0]), '多级智能扫描第 1 级：浅层命中「电影」目录（不扫 DCIM 相机目录）', `mode=${scanState.scan.mode} level=${scanState.scan.scanLevel} dirs=${JSON.stringify(scanState.scan.detectedMovieDirs)}`);
@@ -454,12 +455,29 @@ class CDP {
     console.log('\n── 5b. 内置 HTML5 预览：cinevault://asset/video Range 206 + WebVTT 字幕轨');
     await click('[data-action="open-preview"]');
     await waitFor(`document.querySelector('#preview-video') && document.querySelector('#preview-video').readyState >= 1`, '预览视频加载元数据', 20000);
-    const preview = await evaluate(`(() => { const v = document.querySelector('#preview-video'); return { src: v.src, readyState: v.readyState, videoWidth: v.videoWidth, videoHeight: v.videoHeight, duration: v.duration, error: v.error ? v.error.message || v.error.code : null, tracks: v.textTracks ? v.textTracks.length : -1, trackMode: v.textTracks && v.textTracks[0] ? v.textTracks[0].mode : '', trackLabel: v.textTracks && v.textTracks[0] ? v.textTracks[0].label : '', head: document.querySelector('.preview-head').innerText.replace(/\\s+/g, ' ').trim(), errHidden: document.querySelector('#preview-error').classList.contains('hidden') }; })()`);
+    const preview = await evaluate(`(() => { const v = document.querySelector('#preview-video'); return { src: v.src, readyState: v.readyState, videoWidth: v.videoWidth, videoHeight: v.videoHeight, duration: v.duration, error: v.error ? v.error.message || v.error.code : null, tracks: v.textTracks ? v.textTracks.length : -1, trackMode: v.textTracks && v.textTracks[0] ? v.textTracks[0].mode : '', trackLabel: v.textTracks && v.textTracks[0] ? v.textTracks[0].label : '', head: document.querySelector('.preview-head').innerText.replace(/\\s+/g, ' ').trim(), note: (document.querySelector('#preview-note') || {}).innerText || '', hasToolbar: !!document.querySelector('#preview-toolbar'), errHidden: document.querySelector('#preview-error').classList.contains('hidden') }; })()`);
     evidence.preview = preview;
     check(preview.src === `cinevault://asset/video/${idA}` && preview.error === null, '预览 <video> 使用 cinevault://asset/video/<id> 且无解码错误', `${preview.src}`);
     check(preview.videoWidth === 320 && preview.videoHeight === 180 && preview.duration > 67 && preview.duration < 69, '内置内核解码 MP4/H.264 成功（320×180，≈68s）', `${preview.videoWidth}x${preview.videoHeight} dur=${preview.duration} readyState=${preview.readyState}`);
     check(preview.tracks >= 1 && (preview.trackLabel === 'CineVault Target' || preview.trackLabel === '中文字幕') && preview.trackMode === 'showing' && preview.errHidden === true, 'WebVTT 字幕轨已挂载且仅启用 CineVault 目标语言轨', `tracks=${preview.tracks} label=${preview.trackLabel} mode=${preview.trackMode}`);
-    check(preview.head.includes('目标语言字幕轨') || preview.head.includes('中文字幕轨'), '预览标题说明已加载当前字幕并禁用非目标内置字幕轨', preview.head.slice(0, 80));
+    check(preview.hasToolbar && (preview.head.includes('字幕') || preview.note.includes('单轨') || preview.note.includes('字幕')), '预览工具栏与零泄露单轨提示就绪', preview.head.slice(0, 80));
+    // V1.3: Test preview subtitle off / top-avoid / mask / tall-mask toggles
+    await click('[data-action="preview-sub-mode"][data-mode="off"]');
+    await sleep(250);
+    const previewOff = await evaluate(`(() => { const v = document.querySelector('#preview-video'); const modes = Array.from(v.textTracks || []).map(t => t.mode); return { modes, offActive: document.querySelector('[data-action="preview-sub-mode"][data-mode="off"]').classList.contains('active'), note: (document.querySelector('#preview-note') || {}).innerText || '' }; })()`);
+    check(previewOff.offActive && previewOff.modes.every((m) => m === 'disabled'), 'V1.3 内置预览点击「关闭字幕」彻底禁用所有 textTracks 且不回弹', JSON.stringify(previewOff.modes));
+    await click('[data-action="preview-sub-mode"][data-mode="external"]');
+    await sleep(150);
+    await click('[data-action="preview-style"][data-style="top"]');
+    await sleep(120);
+    const previewTop = await evaluate(`({ topCls: document.querySelector('#preview-mask-band').classList.contains('top-avoid'), topBtnActive: document.querySelector('[data-action="preview-style"][data-style="top"]').classList.contains('active'), hideNative: document.querySelector('#preview-video').classList.contains('preview-hide-native-cue') })`);
+    check(previewTop.topCls && previewTop.topBtnActive && previewTop.hideNative, 'V1.3 内置预览支持切换「顶部避让显示」避开底部硬字幕', JSON.stringify(previewTop));
+    await click('[data-action="preview-style"][data-style="mask"]');
+    await sleep(120);
+    await click('[data-action="preview-mask-tall"]');
+    await sleep(120);
+    const previewMask = await evaluate(`({ maskCls: document.querySelector('#preview-video').classList.contains('preview-opaque-mask'), tallCls: document.querySelector('#preview-mask-band').classList.contains('tall'), maskBtnActive: document.querySelector('[data-action="preview-style"][data-style="mask"]').classList.contains('active') })`);
+    check(previewMask.maskCls && previewMask.tallCls && previewMask.maskBtnActive, 'V1.3 内置预览支持「底部黑底遮挡」与「加高遮罩」防重叠', JSON.stringify(previewMask));
     const rangeRes = await evaluate(`(async () => { const r = await fetch('cinevault://asset/video/${idA}', { headers: { Range: 'bytes=0-1023' } }); const b = await r.arrayBuffer(); const out = { status: r.status, len: b.byteLength, cr: r.headers.get('content-range'), ar: r.headers.get('accept-ranges'), ct: r.headers.get('content-type') }; const r2 = await fetch('cinevault://asset/video/${idA}', { headers: { Range: 'bytes=99000000-' } }); out.badStatus = r2.status; out.badCr = r2.headers.get('content-range'); return out; })()`);
     evidence.videoRange = rangeRes;
     const totalBytes = fs.statSync(A_PATH).size;
@@ -534,14 +552,21 @@ class CDP {
     check(cards.length === 1 && cards[0].includes('盗梦空间') && cards[0].includes('已对齐'), '筛选「🟢 已对齐」仅显示盗梦空间', cards.join(' / '));
     await click('#status-tabs [data-status="all"]');
     await sleep(120);
+    await click('#btn-toggle-filters');
+    await sleep(120);
+    const drawerOpen = await evaluate(`!document.querySelector('#filter-drawer').classList.contains('hidden')`);
+    check(drawerOpen === true, '点击「筛选 ▾」展开折叠筛选抽屉');
     await evaluate(`(() => { const s = document.querySelector('#filter-year'); const opt = Array.from(s.options).find(o => o.value === '2019'); if (!opt) return false; s.value = '2019'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
     await sleep(120);
     cards = await evaluate(`Array.from(document.querySelectorAll('#poster-grid .movie-card')).map(c => c.querySelector('.card-title').innerText)`);
     const yearOpts = await evaluate(`Array.from(document.querySelector('#filter-year').options).map(o => o.value).filter(Boolean)`);
     const genreOpts = await evaluate(`Array.from(document.querySelector('#filter-genre').options).map(o => o.value).filter(Boolean)`);
-    check(cards.length === 1 && cards[0] === '流浪地球' && yearOpts.includes('2010') && yearOpts.includes('2019'), '年份筛选 2019 → 仅流浪地球（选项含 2010/2019）', `years=${yearOpts.join(',')} cards=${cards.join(',')}`);
+    const filterBadge = await evaluate(`({ hidden: document.querySelector('#filter-active-badge').classList.contains('hidden'), text: document.querySelector('#filter-active-badge').textContent.trim() })`);
+    check(cards.length === 1 && cards[0] === '流浪地球' && yearOpts.includes('2010') && yearOpts.includes('2019') && !filterBadge.hidden && filterBadge.text === '1', '年份筛选 2019 → 仅流浪地球（徽章计数=1，选项含 2010/2019）', `years=${yearOpts.join(',')} cards=${cards.join(',')}`);
     check(genreOpts.includes('科幻') && genreOpts.includes('剧情'), '类型筛选选项来自已刮削元数据', genreOpts.join(', '));
     await evaluate(`(() => { const s = document.querySelector('#filter-year'); s.value = ''; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await click('#btn-toggle-filters');
+    await sleep(100);
     const searchAndCount = async (q) => {
       await evaluate(`(() => { const s = document.querySelector('#search-input'); s.value = ${JSON.stringify(q)}; s.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
       await sleep(120);
@@ -596,9 +621,10 @@ class CDP {
     await click('[data-settings-action="clear-assrt"]');
     await waitFor(`(async () => (await window.cv.invoke('config:get')).assrtTokenSet === false)()`, 'ASSRT Token 已清除', 8000);
     check(true, 'ASSRT Token 清除成功');
-    const settingsInfo = await evaluate(`({ text: document.querySelector('#settings-root').innerText, pw: document.querySelector('#tmdb-key-input').type, hasWhatsNewBtn: !!document.querySelector('#btn-settings-whats-new'), hasUiLang: !!document.querySelector('#settings-ui-lang'), hasPresetGlobal: !!document.querySelector('#btn-preset-global') })`);
+    const settingsInfo = await evaluate(`({ text: document.querySelector('#settings-root').innerText, pw: document.querySelector('#tmdb-key-input').type, hasWhatsNewBtn: !!document.querySelector('#btn-settings-whats-new'), hasUiLang: !!document.querySelector('#settings-ui-lang'), hasPresetGlobal: !!document.querySelector('#btn-preset-global'), hasPlayerCard: !!document.querySelector('#settings-player-card'), hasPlayerInput: !!document.querySelector('#external-player-input'), hasPlayerPick: !!document.querySelector('[data-settings-action="pick-player"]') })`);
     check(settingsInfo.text.includes('45.8.2') || settingsInfo.text.includes('ffmpeg'), '设置页显示运行环境信息', settingsInfo.text.split('\n').filter((l) => /Electron|ffmpeg/i.test(l)).slice(0, 2).join(' / '));
     check(settingsInfo.hasWhatsNewBtn && settingsInfo.hasUiLang && settingsInfo.hasPresetGlobal && settingsInfo.text.includes('CC BY-NC 4.0') && settingsInfo.text.includes('CC BY-SA'), '设置页展示 v1.2.0 语言配置、地区预设、合规声明（TMDB / OMDb CC BY-NC 4.0 / TVmaze CC BY-SA）与查看更新说明入口');
+    check(settingsInfo.hasPlayerCard && settingsInfo.hasPlayerInput && settingsInfo.hasPlayerPick, 'V1.3 设置页展示「外部视频播放器」配置卡片（路径输入、选择按钮与已探测播放器列表）');
 
     // v1.2.0 live i18n switch (zh-CN -> en -> zh-CN) + region preset switch (cn -> global -> cn)
     await evaluate(`(() => { const s = document.querySelector('#settings-ui-lang'); s.value = 'en'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
@@ -769,7 +795,9 @@ class CDP {
     const alignStillPaused = pausedJobs.align.status === 'paused';
     evidence.pausedBeforeClear = { scrape: pausedJobs.scrape.status, scrapeTotal: pausedJobs.scrape.total || 0, scrapePause: pauseRace, align: pausedJobs.align.status, alignTotal: pausedJobs.align.total || 0, alignPause: alignRace, scrapeJobFile: fs.existsSync(jobFiles[1]), alignJobFile: fs.existsSync(jobFiles[2]), covers: coversBeforeClear };
     check(pausedJobs.scrape.status === 'paused' && fs.existsSync(jobFiles[1]) && coversBeforeClear === 2 && (!alignStillPaused || fs.existsSync(jobFiles[2])), '清空前构造取消中的队列：刮削处于暂停状态（job 文件存在），对轴任务暂停/已结束均记录，2 张缓存海报在 covers/', `scrape=${pausedJobs.scrape.status} align=${pausedJobs.align.status} ${JSON.stringify(pauseRace)} ${JSON.stringify(alignRace)}`);
-    await click('#btn-clear-library');
+    await click('#btn-top-more');
+    await waitFor(`!document.querySelector('#top-more-menu').classList.contains('hidden')`, '展开顶栏「更多 ▾」菜单');
+    await click('#btn-top-clear');
     await waitFor(`!!document.querySelector('[data-modal="clear"]')`, '弹出清空片库二次确认弹窗');
     const clearModal = await evaluate(`({ text: document.querySelector('[data-modal="clear"]').innerText.replace(/\\s+/g, ' '), hasSafe: document.querySelector('[data-modal="clear"] .confirm-safe').innerText, checked: document.querySelector('#clear-folders-check').checked, hasCheckbox: !!document.querySelector('#clear-folders-check'), confirmText: document.querySelector('[data-modal="clear"] [data-action="clear-confirm"]').innerText.trim(), stats: document.querySelector('[data-modal="clear"] .confirm-stats').innerText.replace(/\\s+/g, ' ') })`);
     evidence.clearModal = { hasSafe: clearModal.hasSafe, checkboxChecked: clearModal.checked, confirmText: clearModal.confirmText, stats: clearModal.stats.slice(0, 120) };
@@ -802,12 +830,15 @@ class CDP {
     const aiOffNow = await evaluate(`window.cv.invoke('ai:getState')`);
     check(aiOffNow.enabled === false, '进入一键流程前确认 AI 已关闭（经典模式，不依赖任何 AI 服务）');
     const btnTexts = await evaluate(`({ pipeline: document.querySelector('#btn-pipeline').innerText.trim(), scrape: document.querySelector('#btn-scrape').innerText.trim(), align: document.querySelector('#btn-top-align').innerText.trim() })`);
-    check(btnTexts.pipeline.includes('⟳ 一键扫描并匹配海报字幕') && btnTexts.scrape.includes('补全海报资料') && btnTexts.align.includes('一键校准字幕'), '主按钮「⟳ 一键扫描并匹配海报字幕」及「补全海报资料」「一键校准字幕」保留', `${btnTexts.pipeline} | ${btnTexts.scrape} | ${btnTexts.align}`);
+    check(btnTexts.pipeline.includes('一键整理片库') && btnTexts.scrape.includes('补全海报资料') && btnTexts.align.includes('一键校准字幕'), '侧栏唯一主按钮「⟳ 一键整理片库」及顶栏「补全海报资料」「一键校准字幕」就位', `${btnTexts.pipeline} | ${btnTexts.scrape} | ${btnTexts.align}`);
 
-    // 12a. Switch to subtitle-only mode from sidebar & verify sync with settings page
+    // 12a. Switch to subtitle-only mode from topbar More menu & verify sync with settings page
+    await click('#btn-top-more');
+    await waitFor(`!document.querySelector('#top-more-menu').classList.contains('hidden')`, '展开「更多 ▾」切换模式');
     await evaluate(`(() => { const s = document.querySelector('#pipeline-mode-select'); s.value = 'subtitle-only'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
-    const fastModeUi = await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); const sideBtn = document.querySelector('#btn-align-all').innerText.trim(); const topBtn = document.querySelector('#btn-top-align').innerText.trim(); return (c.alignMode === 'subtitle-only' && sideBtn.includes('一键极速配字幕') && topBtn.includes('极速配字幕')) ? { alignMode: c.alignMode, sideBtn, topBtn } : null; })()`, '切换极速模式并刷新按钮文案', 8000);
-    check(fastModeUi.alignMode === 'subtitle-only', '侧栏切换极速模式：config.alignMode=subtitle-only，按钮文案切换为「一键极速配字幕」', `${fastModeUi.sideBtn} | ${fastModeUi.topBtn}`);
+    const fastModeUi = await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); const topBtn = document.querySelector('#btn-top-align').innerText.trim(); return (c.alignMode === 'subtitle-only' && topBtn.includes('极速配字幕')) ? { alignMode: c.alignMode, topBtn } : null; })()`, '切换极速模式并刷新按钮文案', 8000);
+    await click('#btn-top-more');
+    check(fastModeUi.alignMode === 'subtitle-only', '「更多 ▾」菜单切换极速模式：config.alignMode=subtitle-only，按钮文案切换为「极速配字幕」', fastModeUi.topBtn);
     await click('#nav-settings');
     await waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && document.querySelector('#settings-align-mode').value === 'subtitle-only'`, '设置页字幕模式同步为 subtitle-only', 8000);
     check(true, '侧栏与设置页字幕处理模式双向同步（subtitle-only）');
@@ -836,8 +867,8 @@ class CDP {
     await click('#nav-settings');
     await waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && !!document.querySelector('#settings-align-mode')`, '切到设置页切回标准模式');
     await evaluate(`(() => { const s = document.querySelector('#settings-align-mode'); s.value = 'standard'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
-    const stdModeUi = await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); const sideSel = document.querySelector('#pipeline-mode-select').value; const sideBtn = document.querySelector('#btn-align-all').innerText.trim(); return (c.alignMode === 'standard' && sideSel === 'standard' && sideBtn.includes('一键校准全部字幕')) ? { alignMode: c.alignMode, sideSel, sideBtn } : null; })()`, '设置页切回标准模式并反向同步侧栏', 8000);
-    check(stdModeUi.alignMode === 'standard' && stdModeUi.sideSel === 'standard', '设置页切回标准模式：侧栏下拉与按钮同步恢复为 standard / 一键校准全部字幕', stdModeUi.sideBtn);
+    const stdModeUi = await waitFor(`(async () => { const c = await window.cv.invoke('config:get'); const modeSel = document.querySelector('#pipeline-mode-select').value; const topBtn = document.querySelector('#btn-top-align').innerText.trim(); return (c.alignMode === 'standard' && modeSel === 'standard' && topBtn.includes('一键校准字幕')) ? { alignMode: c.alignMode, modeSel, topBtn } : null; })()`, '设置页切回标准模式并反向同步顶栏', 8000);
+    check(stdModeUi.alignMode === 'standard' && stdModeUi.modeSel === 'standard', '设置页切回标准模式：下拉与顶栏按钮同步恢复为 standard / 一键校准字幕', stdModeUi.topBtn);
     await click('#nav-library');
     await waitFor(`!document.querySelector('#view-library').classList.contains('hidden')`, '返回海报墙');
 
@@ -869,6 +900,77 @@ class CDP {
     if (dismissBtn) await click('[data-q-action="dismiss"][data-job="pipeline"]');
     await waitFor(`document.querySelector('#queue-dock').classList.contains('hidden')`, '关闭浮窗后队列浮窗隐藏', 12000);
     check(true, '一键流程浮窗可关闭/完成约 9 秒后自动收起');
+
+    // ============================================================ 12c. V1.3 features: TV series collection card + episode modal + embedded und Chinese MKV detection & preview switch
+    console.log('\n── 12c. V1.3 专项：剧集合集卡片 + 选集弹窗 + 无语言标签内嵌中字 MKV 识别与预览切换');
+    const v13Dir = path.join(tmp, 'v13-media');
+    fs.mkdirSync(v13Dir, { recursive: true });
+    fs.copyFileSync(SYNTH, path.join(v13Dir, 'Breaking.Bad.S01E01.1080p.mp4'));
+    fs.copyFileSync(SYNTH, path.join(v13Dir, 'Breaking.Bad.S01E02.1080p.mp4'));
+    const undSrtPath = path.join(tmp, 'und-zh.srt');
+    fs.writeFileSync(undSrtPath, '1\n00:00:01,000 --> 00:00:04,000\n欢迎来到这个精彩的电影世界。\n\n2\n00:00:05,000 --> 00:00:08,000\n这是一条没有语言标签的内嵌中文字幕。\n', 'utf8');
+    const undMkvPath = path.join(v13Dir, '测试内嵌中字.2022.1080p.mkv');
+    const muxRes = spawnSync(info.ffmpegPath, [
+      '-y', '-i', SYNTH, '-i', undSrtPath,
+      '-map', '0:v:0', '-map', '0:a:0', '-map', '1:0',
+      '-c:v', 'copy', '-c:a', 'copy', '-c:s', 'srt',
+      '-metadata:s:s:0', 'language=und',
+      undMkvPath,
+    ], { stdio: 'pipe', timeout: 20000 });
+    check(muxRes.status === 0 && fs.existsSync(undMkvPath), '使用包内 ffmpeg 封装无语言标签（language=und）内嵌中字 MKV 样本');
+    const cfgV13 = await evaluate(`window.cv.invoke('folder:add', ${JSON.stringify(v13Dir)}, { scanMode: 'full' })`);
+    const v13Folder = cfgV13.folders.find((f) => f.path === v13Dir);
+    check(Boolean(v13Folder), '添加 V1.3 专项测试目录');
+    await evaluate(`window.cv.invoke('scan:start', { folderId: ${JSON.stringify(v13Folder.id)}, force: true })`);
+    await waitFor(`(async () => { const s = (await window.cv.invoke('jobs:getStatus')).scan; return s.status === 'done' ? s : null; })()`, 'V1.3 测试目录扫描完成', 40000);
+    await waitFor(`document.querySelectorAll('#poster-grid .movie-card[data-series-key]').length === 1`, '海报墙将 2 集剧集折叠为 1 张合集卡片', 10000);
+    const v13Wall = await evaluate(`(async () => {
+      const list = await window.cv.invoke('library:list');
+      const cards = Array.from(document.querySelectorAll('#poster-grid .movie-card')).map(c => ({ id: c.dataset.id || '', seriesKey: c.dataset.seriesKey || '', text: c.innerText.replace(/\\s+/g, ' ').trim() }));
+      const undMov = list.find(m => m.filename === '测试内嵌中字.2022.1080p.mkv');
+      return { totalMovies: list.length, cards, undMov: undMov ? { id: undMov.id, sub: undMov.sub, streams: undMov.subtitleStreams } : null };
+    })()`);
+    evidence.v13Wall = v13Wall;
+    const seriesCard = v13Wall.cards.find((c) => c.seriesKey);
+    check(v13Wall.totalMovies === 5 && v13Wall.cards.length === 4 && Boolean(seriesCard) && seriesCard.text.includes('共 2 集'), '剧集合集折叠生效：片库 5 个条目在海报墙折叠为 4 张卡片（2 部电影 + 1 张「共 2 集」剧集合集 + 1 部内嵌中字 MKV）', JSON.stringify({ total: v13Wall.totalMovies, cards: v13Wall.cards.length, seriesCard: seriesCard && seriesCard.text.slice(0, 60) }));
+    check(Boolean(v13Wall.undMov && v13Wall.undMov.streams && v13Wall.undMov.streams[0] && v13Wall.undMov.streams[0].langCode === 'zh-CN' && v13Wall.undMov.sub && v13Wall.undMov.sub.status === 'matched' && v13Wall.undMov.sub.source === 'embedded'), '无语言标签（language=und）内嵌中字 MKV 经文本抽样识别为 zh-CN，自动标记 matched（内嵌匹配）而非误报不匹配', JSON.stringify(v13Wall.undMov));
+
+    // Open Series Episode List Modal
+    await click('.movie-card[data-series-key]');
+    await waitFor(`!!document.querySelector('[data-modal="series"]') && document.querySelectorAll('[data-modal="series"] .episode-row').length === 2`, '点击剧集合集卡片打开选集列表弹窗（2 集）', 10000);
+    const seriesModalInfo = await evaluate(`({ text: document.querySelector('[data-modal="series"]').innerText.replace(/\\s+/g, ' ').trim(), rows: document.querySelectorAll('[data-modal="series"] .episode-row').length, hasPlay: !!document.querySelector('[data-action="series-ep-play"]'), hasPreview: !!document.querySelector('[data-action="series-ep-preview"]'), hasDetail: !!document.querySelector('[data-action="series-ep-detail"]') })`);
+    check(seriesModalInfo.rows === 2 && seriesModalInfo.text.includes('S01E01') && seriesModalInfo.text.includes('S01E02') && seriesModalInfo.hasPlay && seriesModalInfo.hasPreview && seriesModalInfo.hasDetail, '剧集选集弹窗正确展示 S01E01 / S01E02 及单集播放/预览/详情入口', seriesModalInfo.text.slice(0, 100));
+    await sleep(250);
+    await screenshot('ui-smoke-17-series-modal.png');
+    await click('[data-action="close-series"]');
+    await waitFor(`!document.querySelector('[data-modal="series"]')`, '关闭剧集选集弹窗');
+
+    // Open embedded-Chinese MKV detail & built-in preview (embedded VTT extraction + off toggle)
+    await click(`.movie-card[data-id="${v13Wall.undMov.id}"]`);
+    await waitFor(`!!document.querySelector('#detail-scroll')`, '打开内嵌中字 MKV 详情页');
+    const detailAdvCollapsed = await evaluate(`({ hasAdv: !!document.querySelector('.detail-advanced'), isOpen: Boolean(document.querySelector('.detail-advanced') && document.querySelector('.detail-advanced').open) })`);
+    check(detailAdvCollapsed.hasAdv && !detailAdvCollapsed.isOpen, '详情页高级诊断区（<details class="detail-advanced">）默认折叠收起');
+    await click('[data-action="open-preview"]');
+    await waitFor(`document.querySelector('#preview-video') && document.querySelector('#preview-emb-select')`, '内嵌中字 MKV 打开内置预览并自动切换至内嵌字幕轨模式', 15000);
+    const embPreview = await waitFor(`(() => { const v = document.querySelector('#preview-video'); const embBtn = document.querySelector('[data-action="preview-sub-mode"][data-mode="embedded"]'); const tracks = Array.from(v.textTracks || []); return (embBtn && embBtn.classList.contains('active') && tracks.some(t => t.mode === 'showing')) ? { tracks: tracks.map(t => ({ label: t.label, mode: t.mode })), embOpts: Array.from(document.querySelector('#preview-emb-select').options).map(o => o.text) } : null; })()`, '内嵌字幕轨通过 subtitle:embeddedVtt 提取并挂载到预览播放器', 15000);
+    check(Boolean(embPreview), '内置预览成功提取并显示内嵌中文字幕轨', JSON.stringify(embPreview));
+    await sleep(250);
+    await screenshot('ui-smoke-18-embedded-preview.png');
+    await click('[data-action="preview-sub-mode"][data-mode="off"]');
+    await sleep(200);
+    const embOff = await evaluate(`Array.from(document.querySelector('#preview-video').textTracks || []).every(t => t.mode === 'disabled')`);
+    check(embOff === true, '内嵌字幕预览切换「关闭字幕」后所有字幕轨彻底关闭');
+    await click('[data-action="close-preview"]');
+    await waitFor(`!document.querySelector('#preview-video')`, '关闭内嵌字幕预览');
+    await click('[data-action="close-detail"]');
+    await waitFor(`!document.querySelector('#detail-scroll')`, '关闭内嵌中字 MKV 详情');
+
+    // Clean up v13 test folder so library returns to the 2 original movies
+    await evaluate(`window.cv.invoke('folder:remove', ${JSON.stringify(v13Folder.id)})`);
+    await waitFor(`document.querySelectorAll('#poster-grid .movie-card').length === 2`, '移除 V1.3 专项测试目录后片库恢复 2 部影片', 10000);
+    const dismissBtn2 = await evaluate(`!!document.querySelector('[data-q-action="dismiss"][data-job="scan"]')`);
+    if (dismissBtn2) await click('[data-q-action="dismiss"][data-job="scan"]');
+    await waitFor(`document.querySelector('#queue-dock').classList.contains('hidden')`, '收起扫描浮窗', 10000);
 
     // ============================================================ 13. console errors / protocol hygiene
     console.log('\n── 13. 渲染进程错误与页面状态');

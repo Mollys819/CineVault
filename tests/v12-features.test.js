@@ -134,7 +134,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     // =========================================================================
     t.section('Pillar 1 — Subtitle Language Detection & Multi-Track Parsing');
 
-    t.ok(SUB_PROBE_VERSION === 2, 'SUB_PROBE_VERSION is 2 for multi-track migration');
+    t.ok(SUB_PROBE_VERSION === 3, 'SUB_PROBE_VERSION is 3 for multi-track + text-sample migration');
 
     const sampleProbeStderr = [
       'Input #0, matroska,webm, from \'movie.mkv\':',
@@ -155,7 +155,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     ].join('\n');
 
     const parsedProbe = parseFfmpegProbeOutput(sampleProbeStderr);
-    t.ok(parsedProbe.subProbeVersion === 2, 'parseFfmpegProbeOutput tags subProbeVersion=2');
+    t.ok(parsedProbe.subProbeVersion === 3, 'parseFfmpegProbeOutput tags subProbeVersion=3');
     t.ok(parsedProbe.hasDolbyVision === true, 'parseFfmpegProbeOutput detects Dolby Vision');
     t.ok(Array.isArray(parsedProbe.subtitleStreams) && parsedProbe.subtitleStreams.length === 3, 'parses all 3 embedded subtitle streams');
     t.ok(parsedProbe.subtitleStreams[0].langCode === 'en' && parsedProbe.subtitleStreams[0].isDefault === true && parsedProbe.subtitleStreams[0].isText === true, 'track #0 parsed as default English text subrip');
@@ -205,7 +205,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
 
     // Test mpv args
     const mpvCalls = [];
-    launchPlayer({
+    await launchPlayer({
       videoPath: dummyVideo,
       subtitlePath: dummySub,
       platform: 'darwin',
@@ -216,7 +216,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
 
     // Test IINA CLI args
     const iinaCalls = [];
-    launchPlayer({
+    await launchPlayer({
       videoPath: dummyVideo,
       subtitlePath: dummySub,
       platform: 'darwin',
@@ -227,7 +227,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
 
     // Test VLC args
     const vlcCalls = [];
-    launchPlayer({
+    await launchPlayer({
       videoPath: dummyVideo,
       subtitlePath: dummySub,
       platform: 'darwin',
@@ -238,7 +238,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
 
     // Test PotPlayer args on Windows
     const potCalls = [];
-    launchPlayer({
+    await launchPlayer({
       videoPath: dummyVideo,
       subtitlePath: dummySub,
       platform: 'win32',
@@ -289,7 +289,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     fs.writeFileSync(wrongExtSrt, '1\n00:00:00,500 --> 00:00:01,800\nWrong language external English line.\n');
 
     const probedReal = await probeMedia(ffmpegPath, synthMkv);
-    t.ok(probedReal.subProbeVersion === 2 && probedReal.subtitleStreams.length === 2, 'probeMedia reads both embedded subtitle tracks from real MKV', JSON.stringify(probedReal.subtitleStreams));
+    t.ok(probedReal.subProbeVersion === 3 && probedReal.subtitleStreams.length === 2, 'probeMedia reads both embedded subtitle tracks from real MKV', JSON.stringify(probedReal.subtitleStreams));
     t.ok(probedReal.subtitleStreams[0].langCode === 'en' && probedReal.subtitleStreams[0].isDefault === true, 'real MKV track #0 is default en');
     t.ok(probedReal.subtitleStreams[1].langCode === 'zh-TW', 'real MKV track #1 is zh-TW');
 
@@ -319,7 +319,7 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     await svc.scanStart({ force: false });
     await waitScanDone(svc);
     const migrated = svc.getMovie(movie.id);
-    t.ok(migrated.subProbeVersion === 2 && migrated.subtitleStreams.length === 2, 'subProbeVersion=1 legacy cache automatically migrates to v2 multi-track on scan');
+    t.ok(migrated.subProbeVersion === 3 && migrated.subtitleStreams.length === 2, 'subProbeVersion=1 legacy cache automatically migrates to v3 multi-track on scan');
 
     // Disable wrong-language external subtitles (non-destructive .disabled.bak)
     const disRes = await svc.disableWrongLangExternalSubtitles(movie.id);
@@ -675,41 +675,43 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     t.section("Pillar 5 — What's New Startup Decision, Persistence & Tri-Lingual Notes");
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    t.ok(pkg.version === '1.2.0', 'package.json version bumped to 1.2.0');
+    t.ok(pkg.version === '1.3.0', 'package.json version bumped to 1.3.0');
 
     // shouldShowWhatsNew decision matrix
-    t.ok(shouldShowWhatsNew('1.2.0', { lastSeenWhatsNewVersion: '', alwaysShowWhatsNew: false }) === true, 'fresh install (empty lastSeen) -> shouldShowWhatsNew=true');
-    t.ok(shouldShowWhatsNew('1.2.0', { lastSeenWhatsNewVersion: '1.1.0', alwaysShowWhatsNew: false }) === true, 'upgrade 1.1.0 -> 1.2.0 -> shouldShowWhatsNew=true');
-    t.ok(shouldShowWhatsNew('1.2.0', { lastSeenWhatsNewVersion: '1.2.0', alwaysShowWhatsNew: false }) === false, 'already seen 1.2.0 & alwaysShow=false -> shouldShowWhatsNew=false');
-    t.ok(shouldShowWhatsNew('1.2.0', { lastSeenWhatsNewVersion: '1.2.0', alwaysShowWhatsNew: true }) === true, 'alwaysShow=true overrides seen version -> shouldShowWhatsNew=true');
-    t.ok(shouldShowWhatsNew('1.2.0', { lastSeenWhatsNewVersion: '1.3.0', alwaysShowWhatsNew: false }) === false, 'newer lastSeen 1.3.0 -> shouldShowWhatsNew=false');
+    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '', alwaysShowWhatsNew: false }) === true, 'fresh install (empty lastSeen) -> shouldShowWhatsNew=true');
+    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.2.0', alwaysShowWhatsNew: false }) === true, 'upgrade 1.2.0 -> 1.3.0 -> shouldShowWhatsNew=true');
+    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.3.0', alwaysShowWhatsNew: false }) === false, 'already seen 1.3.0 & alwaysShow=false -> shouldShowWhatsNew=false');
+    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.3.0', alwaysShowWhatsNew: true }) === true, 'alwaysShow=true overrides seen version -> shouldShowWhatsNew=true');
+    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.4.0', alwaysShowWhatsNew: false }) === false, 'newer lastSeen 1.4.0 -> shouldShowWhatsNew=false');
 
     // Tri-lingual release notes completeness
     for (const loc of ['zh-CN', 'zh-TW', 'en']) {
       const notes = getReleaseNotes(loc);
-      t.ok(Array.isArray(notes) && notes.length >= 3, `release notes (${loc}) include v1.2.0 + history (${notes.length} versions)`);
-      t.ok(notes[0].version === '1.2.0' && notes[0].latest === true, `release notes (${loc}) first entry is v1.2.0`);
-      t.ok(notes[0].headline && notes[0].subtitle && Array.isArray(notes[0].highlights) && notes[0].highlights.length >= 4, `release notes (${loc}) v1.2.0 has headline, subtitle, and >=4 highlight cards`);
+      t.ok(Array.isArray(notes) && notes.length >= 4, `release notes (${loc}) include v1.3.0 + history (${notes.length} versions)`);
+      t.ok(notes[0].version === '1.3.0' && notes[0].latest === true, `release notes (${loc}) first entry is v1.3.0`);
+      t.ok(notes[0].headline && notes[0].subtitle && Array.isArray(notes[0].highlights) && notes[0].highlights.length >= 4, `release notes (${loc}) v1.3.0 has headline, subtitle, and >=4 highlight cards`);
       t.ok(notes[0].highlights.every((h) => h.icon && h.title && h.summary), `release notes (${loc}) all highlight cards have icon/title/summary`);
     }
-    t.ok(RELEASE_NOTES.map((r) => r.version).includes('1.1.0') && RELEASE_NOTES.map((r) => r.version).includes('1.0.0'), 'collapsible history includes v1.1.0 and v1.0.0');
+    const allVersions = RELEASE_NOTES.map((r) => r.version);
+    t.ok(allVersions.includes('1.2.0') && allVersions.includes('1.1.0') && allVersions.includes('1.0.0'), 'collapsible history includes v1.2.0, v1.1.0 and v1.0.0');
+    t.ok(RELEASE_NOTES.filter((r) => r.latest).length === 1 && RELEASE_NOTES[0].version === '1.3.0', 'only v1.3.0 is marked latest: true');
 
     // Persistence of lastSeenWhatsNewVersion & alwaysShowWhatsNew across service restart
     const wnDataDir = path.join(tmpRoot, 'data-wn');
     const wnSvc1 = new LibraryService({ dataDir: wnDataDir, ffmpegPath }).init();
     const st1 = wnSvc1.getWhatsNewState('zh-CN');
-    t.ok(st1.version === '1.2.0' && st1.shouldShow === true && st1.lastSeenWhatsNewVersion === '' && st1.alwaysShowWhatsNew === false, 'fresh LibraryService: getWhatsNewState returns shouldShow=true');
+    t.ok(st1.version === '1.3.0' && st1.shouldShow === true && st1.lastSeenWhatsNewVersion === '' && st1.alwaysShowWhatsNew === false, 'fresh LibraryService: getWhatsNewState returns shouldShow=true');
 
     // Restart without acknowledging -> still shouldShow=true
     const wnSvc2 = new LibraryService({ dataDir: wnDataDir, ffmpegPath }).init();
     const st2 = wnSvc2.getWhatsNewState('zh-CN');
     t.ok(st2.shouldShow === true, 'restarting without acknowledging still shows What\'s New on next boot');
 
-    // Acknowledge -> persists lastSeenWhatsNewVersion='1.2.0' -> next boot shouldShow=false
-    wnSvc2.updateSettings({ lastSeenWhatsNewVersion: '1.2.0' });
+    // Acknowledge -> persists lastSeenWhatsNewVersion='1.3.0' -> next boot shouldShow=false
+    wnSvc2.updateSettings({ lastSeenWhatsNewVersion: '1.3.0' });
     const wnSvc3 = new LibraryService({ dataDir: wnDataDir, ffmpegPath }).init();
     const st3 = wnSvc3.getWhatsNewState('en');
-    t.ok(st3.shouldShow === false && st3.lastSeenWhatsNewVersion === '1.2.0' && st3.notes[0].headline.includes('CineVault v1.2.0'), 'acknowledging persists lastSeenWhatsNewVersion=1.2.0 across restarts');
+    t.ok(st3.shouldShow === false && st3.lastSeenWhatsNewVersion === '1.3.0' && st3.notes[0].headline.includes('CineVault v1.3.0'), 'acknowledging persists lastSeenWhatsNewVersion=1.3.0 across restarts');
 
     // Enable alwaysShowWhatsNew -> next boot shouldShow=true
     wnSvc3.updateSettings({ alwaysShowWhatsNew: true });
@@ -735,6 +737,426 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
       && !isCircuitOutageError(new Error('empty search result')),
       'isCircuitOutageError classifies outages vs normal misses accurately'
     );
+
+    // =========================================================================
+    // PILLAR 6: V1.3 User Feedback Fixes (UI, Player, Embedded Match, Preview, TV Series)
+    // =========================================================================
+    t.section('Pillar 6 — UI Deduplication, External Player Fallback, Embedded Chinese Sampling, Preview VTT & TV Series');
+
+    // 6.1 UI deduplication & progressive disclosure invariants
+    t.ok(!indexHtml.includes('id="btn-top-scan"') && !indexHtml.includes('id="btn-top-scrape"') && !indexHtml.includes('id="btn-align-all"') && !indexHtml.includes('id="btn-clear-library"') && !indexHtml.includes('id="stat-row"'), 'renderer/index.html removed all duplicated sidebar/topbar buttons and redundant stat-row');
+    t.ok(indexHtml.includes('id="top-more-wrap"') && indexHtml.includes('id="btn-top-more"') && indexHtml.includes('id="top-more-menu"') && indexHtml.includes('id="btn-toggle-filters"') && indexHtml.includes('id="filter-drawer"'), 'renderer/index.html includes More dropdown and collapsible filter drawer');
+    t.ok(appJs.includes('detail-advanced') && appJs.includes('preview-sub-mode') && appJs.includes('preview-style') && appJs.includes('subtitle:embeddedVtt') && appJs.includes('seriesModalHtml'), 'renderer/app.js wires progressive detail disclosure, preview subtitle toggle/anti-overlap, and TV series modal');
+
+    // 6.2 External player custom path & fallback when spawn fails
+    const { EventEmitter } = require('node:events');
+    let fallbackCalledWith = null;
+    const brokenSpawn = () => {
+      const ee = new EventEmitter();
+      ee.unref = () => {};
+      setTimeout(() => ee.emit('exit', 1), 15);
+      return ee;
+    };
+    const fallbackRes = await launchPlayer({
+      videoPath: dummyVideo,
+      subtitlePath: dummySub,
+      platform: 'darwin',
+      existsSync: (p) => p === dummyVideo || p === dummySub || p === '/opt/homebrew/bin/mpv',
+      spawnImpl: brokenSpawn,
+      openPathFallback: async (target) => { fallbackCalledWith = target; return ''; },
+    });
+    t.ok(fallbackCalledWith === dummyVideo && fallbackRes.player === 'default', 'launchPlayer falls back to shell.openPath when spawned player exits immediately with non-zero code');
+
+    const customCalls = [];
+    const customRes = await launchPlayer({
+      videoPath: dummyVideo,
+      subtitlePath: dummySub,
+      customPlayerPath: '/Applications/MyCustomPlayer.app',
+      platform: 'darwin',
+      existsSync: (p) => p === dummyVideo || p === dummySub || p === '/Applications/MyCustomPlayer.app',
+      spawnImpl: (cmd, args) => { customCalls.push({ cmd, args }); return { unref() {} }; },
+    });
+    t.ok(customRes.player === 'custom' && customCalls.length === 1 && customCalls[0].cmd.endsWith('open') && customCalls[0].args.includes('/Applications/MyCustomPlayer.app'), 'launchPlayer supports custom macOS .app path');
+
+    // externalPlayerPath setting persistence & detectedPlayers exposure
+    const cfgWithPlayer = svc.updateSettings({ externalPlayerPath: '/Applications/VLC.app' });
+    t.ok(cfgWithPlayer.externalPlayerPath === '/Applications/VLC.app' && Array.isArray(cfgWithPlayer.detectedPlayers), 'updateSettings persists externalPlayerPath and exposes detectedPlayers');
+
+    // 6.3 Built-in preview embedded VTT extraction
+    const embVtt = await svc.getEmbeddedVtt(movie.id, 0);
+    t.ok(embVtt && typeof embVtt.vtt === 'string' && embVtt.vtt.startsWith('WEBVTT') && embVtt.vtt.includes('-->'), 'getEmbeddedVtt extracts playable WEBVTT from embedded track', JSON.stringify(embVtt));
+
+    // 6.4 Embedded Chinese MKV with missing/und language tag -> text sampling identifies zh-CN -> recognized as matched!
+    const undDir = path.join(tmpRoot, 'UndZhMovies');
+    fs.mkdirSync(undDir, { recursive: true });
+    const zhSimpSrt = path.join(tmpRoot, 'src-zh-simp.srt');
+    fs.writeFileSync(zhSimpSrt, '1\n00:00:00,500 --> 00:00:02,000\n欢迎来到这个精彩的电影世界，今天我们一起看电影。\n\n2\n00:00:02,200 --> 00:00:03,800\n这是一段没有语言标签的内置简体中文字幕测试。\n');
+    const undMkv = path.join(undDir, 'Unnamed.Chinese.Track.2024.1080p.mkv');
+    const mkUnd = spawnSync(ffmpegPath, [
+      '-y', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=4',
+      '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono:d=4',
+      '-i', zhSimpSrt,
+      '-map', '0:v:0', '-map', '1:a:0', '-map', '2:s:0',
+      '-c:v', 'libx264', '-t', '4', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '32k', '-c:s', 'srt',
+      '-metadata:s:s:0', 'language=und',
+      '-disposition:s:0', 'default',
+      undMkv,
+    ], { encoding: 'utf8', timeout: 30000 });
+    t.ok(mkUnd.status === 0, 'created synthetic MKV with language=und Simplified Chinese embedded subtitle');
+
+    const probedUnd = await probeMedia(ffmpegPath, undMkv);
+    t.ok(probedUnd.subtitleStreams.length === 1 && probedUnd.subtitleStreams[0].langCode === 'zh-CN' && probedUnd.subtitleStreams[0].langSampled === true, 'probeMedia text-samples language=und track and identifies zh-CN', JSON.stringify(probedUnd.subtitleStreams));
+
+    const undDataDir = path.join(tmpRoot, 'data-und');
+    const undSvc = new LibraryService({ dataDir: undDataDir, ffmpegPath, minSizeBytes: 100 }).init();
+    undSvc.addFolder(undDir, { scanMode: 'full' });
+    await undSvc.scanStart({ force: true });
+    await waitScanDone(undSvc);
+    const undMovie = undSvc.listMovies()[0];
+    const undCov = undSvc.getSubtitleCoverage(undMovie.id);
+    t.ok(undCov.hasEmbeddedTargetLang === true && undCov.hasWrongLangEmbedded === false, 'getSubtitleCoverage recognizes text-sampled embedded zh-CN track as matching target', JSON.stringify(undCov));
+    t.ok(undMovie.sub && undMovie.sub.status === 'matched' && undMovie.sub.source === 'embedded', 'movie with matching embedded Chinese subtitle is marked matched (embedded), not none/mismatch', JSON.stringify(undMovie.sub));
+
+    // 6.5 TV Series TMDB scraping + sibling episode metadata/poster sharing
+    const { TmdbClient } = require('../src/core/tmdb');
+    let tmdbTvCalls = 0;
+    const tvSrv = await startServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/3/search/tv') {
+        tmdbTvCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          results: [{ id: 1396, name: '绝命毒师', original_name: 'Breaking Bad', first_air_date: '2008-01-20', vote_average: 8.9, vote_count: 14000, popularity: 120 }],
+        }));
+      }
+      if (u.pathname === '/3/tv/1396') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          id: 1396, name: '绝命毒师', original_name: 'Breaking Bad', first_air_date: '2008-01-20', vote_average: 8.9, vote_count: 14000,
+          genres: [{ name: '剧情' }, { name: '犯罪' }],
+          overview: '一位高中化学老师踏上不归路。',
+          created_by: [{ name: 'Vince Gilligan' }],
+          credits: { cast: [{ name: 'Bryan Cranston' }, { name: 'Aaron Paul' }] },
+          poster_path: null,
+          number_of_seasons: 5,
+          number_of_episodes: 62,
+        }));
+      }
+      res.writeHead(404); res.end('{}');
+    });
+    try {
+      const tmdbTv = new TmdbClient({ apiKey: 'test-key', baseUrl: `${tvSrv.url}/3`, imageBase: `${tvSrv.url}/img` });
+      const tvRes = await tmdbTv.findMetadata({ isSeries: true, seriesTitle: 'Breaking Bad', cleanTitle: 'Breaking Bad', queries: ['Breaking Bad'], year: '2008' });
+      t.ok(tvRes && tvRes.meta && tvRes.meta.mediaType === 'tv' && tvRes.meta.title === '绝命毒师' && tvRes.meta.year === '2008', 'TmdbClient.findMetadata uses /search/tv + /tv/{id} for series', JSON.stringify(tvRes));
+
+      // Sibling episode metadata sharing in LibraryService
+      const tvDir = path.join(tmpRoot, 'TVShows');
+      fs.mkdirSync(tvDir, { recursive: true });
+      fs.copyFileSync(undMkv, path.join(tvDir, 'Breaking.Bad.S01E01.1080p.mkv'));
+      fs.copyFileSync(undMkv, path.join(tvDir, 'Breaking.Bad.S01E02.1080p.mkv'));
+      const tvDataDir = path.join(tmpRoot, 'data-tv');
+      const tvSvc = new LibraryService({ dataDir: tvDataDir, ffmpegPath, minSizeBytes: 100, tmdb: tmdbTv }).init();
+      tvSvc.updateSettings({
+        tmdbKey: 'test-key',
+        providers: {
+          regionPreset: 'custom',
+          metadataOrder: ['tmdb'],
+          metadataEnabled: { tmdb: true, douban: false, imdb: false, omdb: false, tvmaze: false },
+        },
+      });
+      tvSvc.addFolder(tvDir, { scanMode: 'full' });
+      await tvSvc.scanStart({ force: true });
+      await waitScanDone(tvSvc);
+      const eps = tvSvc.listMovies();
+      t.ok(eps.length === 2 && eps.every((e) => e.parsed && e.parsed.isSeries && e.parsed.seriesKey === eps[0].parsed.seriesKey), 'LibraryService scans 2 Breaking Bad episodes with shared seriesKey');
+      const callsBefore = tmdbTvCalls;
+      tvSvc.scrapeStart({ force: true });
+      await tvSvc.waitScrapeDone();
+      const epsAfter = tvSvc.listMovies();
+      t.ok(epsAfter.every((e) => e.meta && e.meta.title === '绝命毒师'), 'both Breaking Bad episodes receive TV metadata');
+      t.ok(tmdbTvCalls === callsBefore + 1, 'sibling episode reuses cached series metadata without extra TMDB API call', `calls=${tmdbTvCalls - callsBefore}`);
+    } finally {
+      await closeServer(tvSrv.server);
+    }
+
+    // =========================================================================
+    // PILLAR 7: V1.3 Review Fixes Regression Suite (Items 1-6 + UI Cleanups)
+    // =========================================================================
+    t.section('Pillar 7 — Review Fixes: Upgrade/Mixed Subtitles, TV Rematch, Win Picker, Batch Summary & i18n Alignment');
+
+    async function waitJobDone(service, jobKey, timeoutMs = 15000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const st = service.getJobsStatus()[jobKey];
+        if (st && (st.status === 'done' || st.status === 'error')) return st;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`${jobKey} timeout`);
+    }
+
+    // 7.1a Mixed foreign external (.en.srt) + matching embedded Chinese MKV -> embedded wins on scan
+    const mixedDir = path.join(tmpRoot, 'MixedExtEmb');
+    fs.mkdirSync(mixedDir, { recursive: true });
+    const mixedMkv = path.join(mixedDir, 'Mixed.Film.2024.1080p.mkv');
+    fs.copyFileSync(undMkv, mixedMkv);
+    const mixedEnSrt = path.join(mixedDir, 'Mixed.Film.2024.1080p.en.srt');
+    fs.writeFileSync(mixedEnSrt, '1\n00:00:00,500 --> 00:00:02,000\nHello world, this is an English external subtitle.\n\n2\n00:00:02,200 --> 00:00:03,800\nIt should not mask the embedded Chinese track.\n');
+    const mixedSvc = new LibraryService({ dataDir: path.join(tmpRoot, 'data-mixed'), ffmpegPath, minSizeBytes: 100 }).init();
+    mixedSvc.addFolder(mixedDir, { scanMode: 'full' });
+    await mixedSvc.scanStart({ force: true });
+    await waitScanDone(mixedSvc);
+    const mixedMovie = mixedSvc.listMovies()[0];
+    t.ok(
+      mixedMovie.sub && mixedMovie.sub.status === 'matched' && mixedMovie.sub.source === 'embedded' && mixedMovie.sub.activePath === null,
+      'mixed foreign external (.en.srt) + embedded zh-CN MKV selects embedded matched track on scan',
+      JSON.stringify(mixedMovie.sub)
+    );
+    t.ok(
+      Array.isArray(mixedMovie.sub.externalSubtitles) && mixedMovie.sub.externalSubtitles.length === 1 && mixedMovie.sub.externalSubtitles[0].matchesTarget === false,
+      'foreign external subtitle is preserved in externalSubtitles metadata without blocking embedded track',
+      JSON.stringify(mixedMovie.sub.externalSubtitles)
+    );
+
+    // 7.1b Existing library upgrade (subProbeVersion < SUB_PROBE_VERSION) with auto-downloaded mismatch external subtitle
+    const upgDir = path.join(tmpRoot, 'UpgradeExtEmb');
+    fs.mkdirSync(upgDir, { recursive: true });
+    const upgMkv = path.join(upgDir, 'Legacy.Upgrade.2024.1080p.mkv');
+    fs.copyFileSync(undMkv, upgMkv);
+    const upgBadSrt = path.join(upgDir, 'Legacy.Upgrade.2024.1080p.zh.srt');
+    fs.writeFileSync(upgBadSrt, '1\n00:00:00,500 --> 00:00:02,000\nWrong movie mismatched English subtitle downloaded earlier.\n');
+    const upgDataDir = path.join(tmpRoot, 'data-upgrade');
+    const upgSvc1 = new LibraryService({ dataDir: upgDataDir, ffmpegPath, minSizeBytes: 100 }).init();
+    upgSvc1.addFolder(upgDir, { scanMode: 'full' });
+    await upgSvc1.scanStart({ force: true });
+    await waitScanDone(upgSvc1);
+    // Simulate legacy v1.2/v1.3 library entry before text-sampling probe version
+    const upgDbPath = path.join(upgDataDir, 'library.json');
+    const upgDb = JSON.parse(fs.readFileSync(upgDbPath, 'utf8'));
+    const upgRawMovie = Object.values(upgDb.movies)[0];
+    upgRawMovie.subProbeVersion = SUB_PROBE_VERSION - 1;
+    upgRawMovie.subtitleStreams = [];
+    upgRawMovie.sub = {
+      status: 'mismatch',
+      source: 'subhd',
+      activePath: upgBadSrt,
+      activeName: path.basename(upgBadSrt),
+      langCode: 'en',
+      langMatchesTarget: false,
+      logs: ['[legacy] auto-downloaded mismatched subtitle'],
+    };
+    fs.writeFileSync(upgDbPath, JSON.stringify(upgDb, null, 2));
+    // Reload service and run non-forced scan (must detect subProbeVersion < SUB_PROBE_VERSION)
+    const upgSvc2 = new LibraryService({ dataDir: upgDataDir, ffmpegPath, minSizeBytes: 100 }).init();
+    await upgSvc2.scanStart();
+    await waitScanDone(upgSvc2);
+    const upgMovie = upgSvc2.listMovies()[0];
+    t.ok(
+      upgMovie.subProbeVersion >= SUB_PROBE_VERSION && upgMovie.sub.status === 'matched' && upgMovie.sub.source === 'embedded' && upgMovie.sub.activePath === null,
+      'legacy library rescan (subProbeVersion < current) re-probes and switches mismatch auto-downloaded external to embedded zh-CN',
+      JSON.stringify({ ver: upgMovie.subProbeVersion, sub: upgMovie.sub })
+    );
+    t.ok(
+      !fs.existsSync(upgBadSrt) && fs.existsSync(`${upgBadSrt}.disabled.bak`),
+      'superseded auto-downloaded mismatch external subtitle is safely renamed to .disabled.bak on scan upgrade'
+    );
+
+    // 7.1c alignMovie on mismatch auto-downloaded external + matching embedded track switches to embedded & disables old file
+    const alignBadSrt = path.join(upgDir, 'Legacy.Upgrade.2024.1080p.auto.srt');
+    fs.writeFileSync(alignBadSrt, '1\n00:00:00,500 --> 00:00:02,000\nMismatched opensubtitles external file.\n');
+    upgMovie.sub = {
+      status: 'mismatch',
+      source: 'opensubtitles',
+      activePath: alignBadSrt,
+      activeName: path.basename(alignBadSrt),
+      langCode: 'en',
+      langMatchesTarget: false,
+      logs: [],
+    };
+    t.ok(upgSvc2._hasTargetActiveSubtitle(upgMovie) === false, '_hasTargetActiveSubtitle returns false when status === mismatch');
+    const alignedUpg = await upgSvc2.alignMovie(upgMovie.id);
+    t.ok(
+      alignedUpg.sub.status === 'matched' && alignedUpg.sub.source === 'embedded' && alignedUpg.sub.activePath === null,
+      'alignMovie switches mismatch external subtitle to matching embedded Chinese track',
+      JSON.stringify(alignedUpg.sub)
+    );
+    t.ok(
+      !fs.existsSync(alignBadSrt) && fs.existsSync(`${alignBadSrt}.disabled.bak`),
+      'alignMovie safely renames superseded auto-downloaded external subtitle to .disabled.bak'
+    );
+
+    // 7.1d User's own local external subtitle is NEVER renamed/deleted when switching to embedded
+    const userLocalSrt = path.join(upgDir, 'Legacy.Upgrade.2024.1080p.user.srt');
+    fs.writeFileSync(userLocalSrt, '1\n00:00:00,500 --> 00:00:02,000\nUser local English subtitle.\n');
+    alignedUpg.sub = {
+      status: 'mismatch',
+      source: 'local',
+      activePath: userLocalSrt,
+      activeName: path.basename(userLocalSrt),
+      langCode: 'en',
+      langMatchesTarget: false,
+      logs: [],
+    };
+    const alignedLocal = await upgSvc2.alignMovie(alignedUpg.id);
+    t.ok(
+      alignedLocal.sub.status === 'matched' && alignedLocal.sub.source === 'embedded' && fs.existsSync(userLocalSrt),
+      'switching to embedded never deletes or renames user local external subtitle'
+    );
+
+    // 7.2 Manual TV series rematch (rematchSearch queries TMDB tv+movie; rematchApply fetches /tv/{id} & syncs siblings)
+    let rematchTvDetailCalls = 0;
+    let rematchMovieDetailCalls = 0;
+    const tinyJpg = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]),
+      Buffer.alloc(1400, 0x20),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    const rmSrv = await startServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/3/search/tv') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          results: [{ id: 60059, name: '风骚律师', original_name: 'Better Call Saul', first_air_date: '2015-02-08', vote_average: 8.7, vote_count: 5200, popularity: 95 }],
+        }));
+      }
+      if (u.pathname === '/3/search/movie') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        // Same numeric id 60059 as TV show to verify mediaType-scoped dedupe!
+        return res.end(JSON.stringify({
+          results: [{ id: 60059, title: 'Better Call Saul Documentary', original_title: 'Better Call Saul Documentary', release_date: '2016-01-01', vote_average: 6.5, vote_count: 100, popularity: 10 }],
+        }));
+      }
+      if (u.pathname === '/3/tv/60059') {
+        rematchTvDetailCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          id: 60059, name: '风骚律师', original_name: 'Better Call Saul', first_air_date: '2015-02-08', vote_average: 8.7, vote_count: 5200,
+          genres: [{ name: '剧情' }, { name: '犯罪' }],
+          overview: '吉米·麦吉尔蜕变为索尔·古德曼的故事。',
+          created_by: [{ name: 'Vince Gilligan' }],
+          credits: { cast: [{ name: 'Bob Odenkirk' }] },
+          poster_path: '/bcs.jpg',
+          number_of_seasons: 6,
+          number_of_episodes: 63,
+        }));
+      }
+      if (u.pathname === '/3/movie/60059') {
+        rematchMovieDetailCalls += 1;
+        res.writeHead(404); return res.end('{}');
+      }
+      if (u.pathname === '/img/bcs.jpg') {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+        return res.end(tinyJpg);
+      }
+      res.writeHead(404); res.end('{}');
+    });
+    try {
+      const rmTmdb = new TmdbClient({ apiKey: 'test-key', baseUrl: `${rmSrv.url}/3`, imageBase: `${rmSrv.url}/img` });
+      const rmTvDir = path.join(tmpRoot, 'RematchTV');
+      fs.mkdirSync(rmTvDir, { recursive: true });
+      fs.copyFileSync(undMkv, path.join(rmTvDir, 'Mystery.Show.S01E01.1080p.mkv'));
+      fs.copyFileSync(undMkv, path.join(rmTvDir, 'Mystery.Show.S01E02.1080p.mkv'));
+      const rmDataDir = path.join(tmpRoot, 'data-rematch-tv');
+      const rmSvc = new LibraryService({ dataDir: rmDataDir, ffmpegPath, minSizeBytes: 100, tmdb: rmTmdb }).init();
+      rmSvc.updateSettings({
+        tmdbKey: 'test-key',
+        providers: {
+          regionPreset: 'custom',
+          metadataOrder: ['tmdb'],
+          metadataEnabled: { tmdb: true, douban: false, imdb: false, omdb: false, tvmaze: false },
+        },
+      });
+      rmSvc.addFolder(rmTvDir, { scanMode: 'full' });
+      await rmSvc.scanStart({ force: true });
+      await waitScanDone(rmSvc);
+      const rmEps = rmSvc.listMovies();
+      const candidates = await rmSvc.rematchSearch(rmEps[0].id, 'Better Call Saul');
+      const tvCand = candidates.find((c) => c.source === 'tmdb' && c.mediaType === 'tv' && String(c.id) === '60059');
+      const mvCand = candidates.find((c) => c.source === 'tmdb' && c.mediaType === 'movie' && String(c.id) === '60059');
+      t.ok(Boolean(tvCand) && Boolean(mvCand), 'rematchSearch on TV series returns both TMDB tv and movie candidates without numeric ID collision', JSON.stringify(candidates));
+      t.ok(candidates.indexOf(tvCand) < candidates.indexOf(mvCand), 'rematchSearch prioritizes TMDB tv candidate before movie candidate for series');
+
+      const applied = await rmSvc.rematchApply(rmEps[0].id, tvCand);
+      t.ok(rematchTvDetailCalls === 1 && rematchMovieDetailCalls === 0, 'rematchApply calls TMDB /tv/{id} rather than /movie/{id}');
+      const afterEps = rmSvc.listMovies();
+      t.ok(
+        applied.meta && applied.meta.title === '风骚律师' && afterEps.every((e) => e.meta && e.meta.title === '风骚律师' && e.status === 'ready' && !e.error),
+        'rematchApply syncs TV series metadata and ready status to all sibling episodes',
+        JSON.stringify(afterEps.map((e) => ({ id: e.id, title: e.meta && e.meta.title, status: e.status })))
+      );
+      t.ok(
+        afterEps.every((e) => e.meta && e.meta.posterFile && fs.existsSync(path.join(rmDataDir, e.meta.posterFile))),
+        'rematchApply copies downloaded series poster to every sibling episode cover file',
+        JSON.stringify(afterEps.map((e) => ({ id: e.id, posterFile: e.meta && e.meta.posterFile, posterError: e.meta && e.meta.posterError })))
+      );
+    } finally {
+      await closeServer(rmSrv.server);
+    }
+
+    // 7.3 Windows .bat/.cmd rejection in updateSettings + electron/main.js dialog:pickPlayer checks
+    let batErr = null;
+    try { svc.updateSettings({ externalPlayerPath: 'C:\\Tools\\mpv.bat' }); } catch (e) { batErr = e; }
+    let cmdErr = null;
+    try { svc.updateSettings({ externalPlayerPath: 'C:\\Tools\\launch.CMD' }); } catch (e) { cmdErr = e; }
+    t.ok(Boolean(batErr) && /bat|cmd/i.test(batErr.message) && /\.exe/i.test(batErr.message), 'updateSettings rejects .bat externalPlayerPath with clear .exe guidance', batErr && batErr.message);
+    t.ok(Boolean(cmdErr) && /bat|cmd/i.test(cmdErr.message), 'updateSettings rejects .CMD externalPlayerPath (case-insensitive)', cmdErr && cmdErr.message);
+    const exeCfg = svc.updateSettings({ externalPlayerPath: 'C:\\Program Files\\mpv\\mpv.exe' });
+    t.ok(exeCfg.externalPlayerPath === 'C:\\Program Files\\mpv\\mpv.exe', 'updateSettings accepts .exe externalPlayerPath');
+    svc.updateSettings({ externalPlayerPath: '' });
+
+    const p7MainJs = fs.readFileSync(path.join(ROOT, 'electron/main.js'), 'utf8');
+    const pickIdx = p7MainJs.indexOf("handle('dialog:pickPlayer'");
+    const pickPlayerBlock = pickIdx >= 0 ? p7MainJs.slice(pickIdx, pickIdx + 1200) : '';
+    t.ok(
+      p7MainJs.includes('PICK_PLAYER_LABELS') && pickPlayerBlock.includes("extensions: ['exe']") && !pickPlayerBlock.includes("'bat'") && !pickPlayerBlock.includes("'cmd'"),
+      'electron/main.js dialog:pickPlayer localizes labels and restricts Windows extensions to exe only'
+    );
+
+    // 7.4 Standard-mode batch align & pipeline completion message includes 🔵 内置已匹配 N 部
+    undSvc.alignAllStart({ mode: 'standard' });
+    const stdAlignDone = await waitJobDone(undSvc, 'align');
+    t.ok(
+      stdAlignDone.matched === 1 && typeof stdAlignDone.message === 'string' && stdAlignDone.message.includes('🔵 内置已匹配 1 部'),
+      'standard-mode alignAll completion message reports matched embedded count',
+      JSON.stringify(stdAlignDone)
+    );
+    // Simulate a movie in standard-mode pipeline whose mismatch external subtitle gets rescued by its embedded Chinese track
+    const pipeMovie = undSvc.listMovies()[0];
+    pipeMovie.status = 'ready';
+    pipeMovie.meta = { title: 'Test Embedded Movie', year: '2024', source: 'tmdb' };
+    pipeMovie.sub = { status: 'mismatch', source: 'subhd', activePath: null, activeName: null, langCode: 'en', langMatchesTarget: false, logs: [] };
+    undSvc.pipelineStart({ alignMode: 'standard' });
+    const stdPipeDone = await waitJobDone(undSvc, 'pipeline');
+    t.ok(
+      typeof stdPipeDone.message === 'string' && stdPipeDone.message.includes('🔵 内置已匹配 1 部'),
+      'standard-mode pipeline completion message reports matched embedded count',
+      JSON.stringify(stdPipeDone)
+    );
+
+    // 7.5 i18n 3-locale 100% key & placeholder alignment + UI/CSS review invariants
+    const p7ZhCNKeys = Object.keys(i18n.DICT['zh-CN']).sort();
+    const p7ZhTWKeys = Object.keys(i18n.DICT['zh-TW']).sort();
+    const p7EnKeys = Object.keys(i18n.DICT.en).sort();
+    t.eq(JSON.stringify(p7ZhCNKeys), JSON.stringify(p7ZhTWKeys), 'i18n zh-CN and zh-TW have 100% identical key sets');
+    t.eq(JSON.stringify(p7ZhCNKeys), JSON.stringify(p7EnKeys), 'i18n zh-CN and en have 100% identical key sets');
+    const placeholderMismatches = [];
+    const extractPlaceholders = (s) => Array.from(new Set(String(s).match(/\{\w+\}/g) || [])).sort().join(',');
+    for (const k of p7ZhCNKeys) {
+      const pCn = extractPlaceholders(i18n.DICT['zh-CN'][k]);
+      const pTw = extractPlaceholders(i18n.DICT['zh-TW'][k]);
+      const pEn = extractPlaceholders(i18n.DICT.en[k]);
+      if (pCn !== pTw || pCn !== pEn) placeholderMismatches.push(`${k}: zh-CN=[${pCn}] zh-TW=[${pTw}] en=[${pEn}]`);
+    }
+    t.ok(placeholderMismatches.length === 0, 'all i18n keys have 100% matching placeholders across zh-CN, zh-TW, and en', placeholderMismatches.join('; '));
+    for (const reqKey of ['seriesBtnRematch', 'rematchSeriesTitle', 'setPlayerAutoBadge', 'previewEmbeddedNote']) {
+      t.ok(Boolean(i18n.DICT['zh-CN'][reqKey] && i18n.DICT['zh-TW'][reqKey] && i18n.DICT.en[reqKey]), `i18n includes new key ${reqKey} in all 3 locales`);
+    }
+
+    const p7StylesCss = fs.readFileSync(path.join(ROOT, 'renderer/styles.css'), 'utf8');
+    t.ok(!appJs.includes('function renderStats') && !appJs.includes('renderStats(') && !appJs.includes('#stat-row'), 'renderer/app.js removed dead renderStats and #stat-row listener');
+    t.ok(appJs.includes('detailAdvOpen') && appJs.includes("details.detail-advanced"), 'renderer/app.js preserves details.detail-advanced open state across modal redraws');
+    t.ok(appJs.includes('previewEmbeddedNote') && appJs.includes('setPlayerAutoBadge') && appJs.includes("p.command || p.path || ''") && appJs.includes('series-rematch') && appJs.includes("invoke('align:startAll'") && appJs.includes('externalSubBad'), 'renderer/app.js includes all UI/UX fixes (preview note, player pill/badge, series rematch, preview fallback)');
+    t.ok(/\.toast-root\s*\{[^}]*top:\s*64px/.test(p7StylesCss) && /body\.is-mac\s+\.toast-root\s*\{[^}]*top:\s*72px/.test(p7StylesCss), 'renderer/styles.css places .toast-root below topbar (64px / 72px on macOS)');
   } finally {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }

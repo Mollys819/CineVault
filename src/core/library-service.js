@@ -37,7 +37,7 @@ const {
   extractAudioEnvelope, computeAlignmentFromEnvelope, alignCuesToVideo, FAST_SEEK_MIN_DURATION_SEC,
 } = require('./audio-align');
 const {
-  SUB_PROBE_VERSION, probeMedia, launchPlayer, extractEmbeddedSubtitle,
+  SUB_PROBE_VERSION, probeMedia, detectPlayers, launchPlayer, extractEmbeddedSubtitle,
   checkRemuxSafety, backupVideoPathFor, remuxVideoSubtitles, restoreOriginalVideo,
 } = require('./media');
 const { HttpClient } = require('./http-client');
@@ -177,6 +177,7 @@ class LibraryService {
       providers: normalizeProviderSettings({}, 'cn'),
       opaqueMaskMode: false,
       autoAiTranslateFallback: false,
+      externalPlayerPath: '',
       lastSeenWhatsNewVersion: '',
       alwaysShowWhatsNew: false,
       ai: normalizeAiConfig(null),
@@ -235,6 +236,7 @@ class LibraryService {
         providers: normalizeProviderSettings(cfg.providers || {}, regionPreset),
         opaqueMaskMode: Boolean(cfg.opaqueMaskMode),
         autoAiTranslateFallback: Boolean(cfg.autoAiTranslateFallback),
+        externalPlayerPath: typeof cfg.externalPlayerPath === 'string' ? cfg.externalPlayerPath.trim() : '',
         lastSeenWhatsNewVersion: typeof cfg.lastSeenWhatsNewVersion === 'string' ? cfg.lastSeenWhatsNewVersion.trim() : '',
         alwaysShowWhatsNew: Boolean(cfg.alwaysShowWhatsNew),
         ai: normalizeAiConfig(cfg.ai),
@@ -394,7 +396,7 @@ class LibraryService {
   }
 
   _publicConfig() {
-    let version = '1.2.0';
+    let version = '1.3.0';
     try { version = require('../../package.json').version; } catch (_) { /* ignore */ }
     const sanitizeCatalog = (list) => list.map(({ id, name, requiresKey, regions, attribution }) => ({
       id, name, requiresKey: Boolean(requiresKey), regions: regions || [], attribution: attribution || null,
@@ -426,6 +428,17 @@ class LibraryService {
       providerCircuit: this.circuitBreaker ? this.circuitBreaker.snapshot() : {},
       opaqueMaskMode: Boolean(this.config.opaqueMaskMode),
       autoAiTranslateFallback: Boolean(this.config.autoAiTranslateFallback),
+      externalPlayerPath: this.config.externalPlayerPath || '',
+      detectedPlayers: detectPlayers(this.platform, {
+        env: this._options.env || process.env,
+        home: this._options.home,
+        customPlayerPath: this.config.externalPlayerPath || '',
+      }).map((p) => ({
+        id: p.id,
+        label: p.label,
+        command: p.command,
+        supportsSubCli: p.supportsSubCli !== false,
+      })),
       lastSeenWhatsNewVersion: this.config.lastSeenWhatsNewVersion || '',
       alwaysShowWhatsNew: Boolean(this.config.alwaysShowWhatsNew),
       imdbFallback: true,
@@ -493,8 +506,15 @@ class LibraryService {
     uiLang = undefined, metaLang = undefined, subtitleLang = undefined,
     regionPreset = undefined, providers = undefined,
     opaqueMaskMode = undefined, autoAiTranslateFallback = undefined,
+    externalPlayerPath = undefined, clearExternalPlayerPath = false,
     lastSeenWhatsNewVersion = undefined, alwaysShowWhatsNew = undefined,
   } = {}) {
+    if (!clearExternalPlayerPath && typeof externalPlayerPath === 'string') {
+      const trimmedPlayer = externalPlayerPath.trim();
+      if (trimmedPlayer && /\.(bat|cmd)$/i.test(trimmedPlayer)) {
+        throw new Error('不支持选择 .bat / .cmd 批处理脚本作为外部播放器，请直接选择播放器本体 .exe 可执行文件');
+      }
+    }
     if (clearTmdbKey) this.config.tmdbKey = '';
     else if (typeof tmdbKey === 'string' && tmdbKey.trim()) this.config.tmdbKey = tmdbKey.trim();
     if (clearAssrtToken) this.config.assrtToken = '';
@@ -549,6 +569,11 @@ class LibraryService {
     }
     if (autoAiTranslateFallback !== undefined && autoAiTranslateFallback !== null) {
       this.config.autoAiTranslateFallback = Boolean(autoAiTranslateFallback);
+    }
+    if (clearExternalPlayerPath) {
+      this.config.externalPlayerPath = '';
+    } else if (typeof externalPlayerPath === 'string') {
+      this.config.externalPlayerPath = externalPlayerPath.trim();
     }
     if (typeof lastSeenWhatsNewVersion === 'string') {
       this.config.lastSeenWhatsNewVersion = lastSeenWhatsNewVersion.trim();
@@ -605,6 +630,28 @@ class LibraryService {
             sub.activeLangLabel = langLabel(matchingExt.langCode);
             sub.langMatchesTarget = true;
             sub.isOpaqueMask = Boolean(matchingExt.isOpaqueMask);
+            sub.embeddedMatch = false;
+            moviesChanged = true;
+          }
+        }
+        if (!sub.activePath || !fs.existsSync(sub.activePath)) {
+          const embSub = this._newSubFromEmbedded(m.subtitleStreams || [], sub.logs || [], this.config.subtitleLang);
+          if (embSub) {
+            m.sub = embSub;
+            moviesChanged = true;
+          } else if (sub.source === 'embedded' || sub.embeddedMatch) {
+            m.sub = {
+              ...sub,
+              status: 'none',
+              source: null,
+              embeddedMatch: false,
+              embeddedSubIndex: null,
+              activePath: null,
+              activeLang: 'und',
+              activeLangLabel: langLabel('und'),
+              langMatchesTarget: false,
+              summary: '⚪ 缺字幕',
+            };
             moviesChanged = true;
           }
         }
@@ -918,12 +965,56 @@ class LibraryService {
     };
   }
 
+  _isEmbeddedStreamTargetMatch(stream, targetLang = null) {
+    if (!stream) return false;
+    const want = normSubtitleLang(targetLang || this.config.subtitleLang || 'zh-CN');
+    return isLangMatch(stream.langCode, want, { acceptUnspecifiedChinese: true });
+  }
+
+  _findMatchingEmbeddedStream(streams, targetLang = null) {
+    const list = Array.isArray(streams) ? streams : [];
+    const matched = list.filter((s) => this._isEmbeddedStreamTargetMatch(s, targetLang));
+    if (!matched.length) return null;
+    // Prefer text tracks over bitmap tracks, and default tracks first within same kind.
+    return matched.sort((a, b) => {
+      const aText = (a.isText && !a.isBitmap) ? 1 : 0;
+      const bText = (b.isText && !b.isBitmap) ? 1 : 0;
+      if (bText !== aText) return bText - aText;
+      return (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0);
+    })[0];
+  }
+
+  _hasMatchingEmbeddedSubtitle(movie, targetLang = null) {
+    return Boolean(this._findMatchingEmbeddedStream(movie && movie.subtitleStreams, targetLang));
+  }
+
+  _newSubFromEmbedded(streams, existingLogs = [], targetLang = null) {
+    const match = this._findMatchingEmbeddedStream(streams, targetLang);
+    if (!match) return null;
+    const now = nowIso();
+    const label = match.langLabel || langLabel(match.langCode || 'und');
+    return {
+      status: 'matched',
+      source: 'embedded',
+      embeddedMatch: true,
+      embeddedSubIndex: match.subIndex,
+      activePath: null,
+      activeLang: match.langCode || 'und',
+      activeLangLabel: label,
+      langMatchesTarget: true,
+      externalSubtitles: [],
+      summary: `🔵 内置轨道已匹配（#${match.subIndex} · ${label}）`,
+      logs: [{ at: now, action: 'scan', message: `检测到匹配的内置字幕轨 #${match.subIndex}（${label}）` }, ...(existingLogs || [])].slice(0, 40),
+    };
+  }
+
   _computeSubtitleCoverage(movie) {
     const targetLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
     const streams = Array.isArray(movie && movie.subtitleStreams) ? movie.subtitleStreams : [];
     const sub = (movie && movie.sub) || {};
-    const hasEmbeddedTargetLang = streams.some((s) => isLangMatch(s.langCode, targetLang));
-    const wrongLangEmbedded = streams.filter((s) => !isLangMatch(s.langCode, targetLang));
+    const matchedEmbeddedStreams = streams.filter((s) => this._isEmbeddedStreamTargetMatch(s, targetLang));
+    const hasEmbeddedTargetLang = matchedEmbeddedStreams.length > 0;
+    const wrongLangEmbedded = streams.filter((s) => !this._isEmbeddedStreamTargetMatch(s, targetLang));
     const hasWrongLangEmbedded = wrongLangEmbedded.length > 0;
     const hasDefaultWrongLangEmbedded = wrongLangEmbedded.some((s) => s.isDefault);
     const hasActiveSub = Boolean(sub.activePath && fs.existsSync(sub.activePath));
@@ -940,6 +1031,7 @@ class LibraryService {
       targetLangLabel: langLabel(targetLang),
       hasEmbeddedSub: streams.length > 0,
       hasEmbeddedTargetLang,
+      matchedEmbeddedStreams,
       hasWrongLangEmbedded,
       hasDefaultWrongLangEmbedded,
       wrongLangEmbeddedCount: wrongLangEmbedded.length,
@@ -977,7 +1069,7 @@ class LibraryService {
           job.updatedAt = nowIso();
           continue;
         }
-        const parsed = parseFilename(path.basename(file.path));
+        const parsed = parseFilename(file.path);
         let mediaInfo = null;
         let probeError = null;
         try {
@@ -987,6 +1079,7 @@ class LibraryService {
         if (gen !== this._gen) return;
         const allExternals = this._detectLocalSubtitles(file.path);
         const localSub = allExternals[0] || null;
+        const targetLocalSub = allExternals.find((x) => x.matchesTarget || x.langCode === 'und') || null;
         const subtitleStreams = mediaInfo && Array.isArray(mediaInfo.subtitleStreams)
           ? mediaInfo.subtitleStreams
           : (existing && Array.isArray(existing.subtitleStreams) ? existing.subtitleStreams : []);
@@ -995,25 +1088,52 @@ class LibraryService {
         if (existing) {
           const titleChanged = existing.parsed?.cleanTitle !== parsed.cleanTitle || (existing.parsed?.year || null) !== (parsed.year || null);
           const oldSub = existing.sub || { status: 'none', logs: [] };
+          const prevLogs = titleChanged ? [] : (oldSub.logs || []);
           let sub;
           if (oldSub.activePath && fs.existsSync(oldSub.activePath) && !titleChanged) {
             const det = detectSubtitleFileLang(oldSub.activePath);
             const activeLang = det.langCode || oldSub.activeLang || 'und';
-            sub = {
-              ...oldSub,
-              activeLang,
-              activeLangLabel: langLabel(activeLang),
-              langMatchesTarget: isLangMatch(activeLang, this.config.subtitleLang),
-              externalSubtitles: allExternals,
-              status: fileUnchanged ? oldSub.status : 'unchecked',
-              summary: fileUnchanged ? oldSub.summary : '影片文件有更新，字幕等待重新检查',
-            };
-          } else if (localSub) {
-            sub = this._newSubFromLocal(localSub, titleChanged ? [] : (oldSub.logs || []), allExternals);
+            const langMatchesTarget = isLangMatch(activeLang, this.config.subtitleLang);
+            const isMismatchOrWrongLang = oldSub.status === 'mismatch' || (!langMatchesTarget && activeLang !== 'und');
+            const embeddedSub = isMismatchOrWrongLang ? this._newSubFromEmbedded(subtitleStreams, prevLogs) : null;
+            if (embeddedSub) {
+              let disabledPath = null;
+              if (oldSub.source && oldSub.source !== 'local') {
+                disabledPath = this._disableSupersededActiveSubtitle(oldSub.activePath);
+              }
+              const remainingExternals = disabledPath ? this._detectLocalSubtitles(file.path) : allExternals;
+              const extraLog = disabledPath
+                ? { at: nowIso(), action: 'disable-superseded', message: `扫描升级检测到匹配内置字幕轨，已自动停用旧失效外挂字幕：${path.basename(oldSub.activePath)} → ${path.basename(disabledPath)}` }
+                : { at: nowIso(), action: 'scan', message: `已切换至匹配的内置字幕轨，忽略失效/非目标外挂字幕：${path.basename(oldSub.activePath)}` };
+              sub = {
+                ...embeddedSub,
+                externalSubtitles: remainingExternals,
+                logs: [extraLog, ...(embeddedSub.logs || [])].slice(0, 50),
+              };
+            } else {
+              sub = {
+                ...oldSub,
+                activeLang,
+                activeLangLabel: langLabel(activeLang),
+                langMatchesTarget,
+                externalSubtitles: allExternals,
+                status: fileUnchanged ? oldSub.status : 'unchecked',
+                summary: fileUnchanged ? oldSub.summary : '影片文件有更新，字幕等待重新检查',
+              };
+            }
+          } else if (targetLocalSub) {
+            sub = this._newSubFromLocal(targetLocalSub, prevLogs, allExternals);
           } else {
-            sub = titleChanged
-              ? { status: 'none', activePath: null, externalSubtitles: [], logs: [] }
-              : { ...oldSub, status: 'none', activePath: null, externalSubtitles: [], summary: '⚪ 缺字幕' };
+            const embeddedSub = this._newSubFromEmbedded(subtitleStreams, prevLogs);
+            if (embeddedSub) {
+              sub = { ...embeddedSub, externalSubtitles: allExternals };
+            } else if (localSub) {
+              sub = this._newSubFromLocal(localSub, prevLogs, allExternals);
+            } else {
+              sub = titleChanged
+                ? { status: 'none', activePath: null, externalSubtitles: [], logs: [] }
+                : { ...oldSub, status: 'none', source: null, embeddedMatch: false, activePath: null, externalSubtitles: [], summary: '⚪ 缺字幕' };
+            }
           }
           Object.assign(existing, {
             folderId: file.folderId, size: st.size, mtimeMs, parsed,
@@ -1037,9 +1157,19 @@ class LibraryService {
           job.updated += 1;
         } else {
           const id = sha1Hex(file.path).slice(0, 16);
-          const sub = localSub
-            ? this._newSubFromLocal(localSub, [], allExternals)
-            : { status: 'none', activePath: null, externalSubtitles: [], logs: [] };
+          let sub;
+          if (targetLocalSub) {
+            sub = this._newSubFromLocal(targetLocalSub, [], allExternals);
+          } else {
+            const embeddedSub = this._newSubFromEmbedded(subtitleStreams, []);
+            if (embeddedSub) {
+              sub = { ...embeddedSub, externalSubtitles: allExternals };
+            } else if (localSub) {
+              sub = this._newSubFromLocal(localSub, [], allExternals);
+            } else {
+              sub = { status: 'none', activePath: null, externalSubtitles: [], logs: [] };
+            }
+          }
           this.library.movies[id] = {
             id,
             path: file.path,
@@ -1273,8 +1403,30 @@ class LibraryService {
   }
 
   async _scrapeMovie(movie, { extraQueries = [], gen = null } = {}) {
-    const parsed = movie.parsed || parseFilename(movie.filename);
+    const parsed = movie.parsed || parseFilename(movie.path || movie.filename);
     if (isCameraClipMovie(movie)) throw new Error('疑似相机/手机素材（流水号文件名），已跳过在线刮削');
+    // For TV series episodes, reuse already-scraped series metadata & poster from sibling episodes to avoid redundant requests.
+    if (parsed && parsed.isSeries && parsed.seriesKey && !extraQueries.length) {
+      const sibling = Object.values(this.library.movies).find((m) => (
+        m && m.id !== movie.id && m.status === 'ready' && m.meta && m.parsed && m.parsed.isSeries && m.parsed.seriesKey === parsed.seriesKey
+      ));
+      if (sibling && sibling.meta) {
+        const cloned = { ...sibling.meta, sharedFromSeries: true, matchedAt: nowIso() };
+        if (sibling.meta.posterFile) {
+          const srcCover = path.join(this.dataDir, sibling.meta.posterFile);
+          const dstCover = path.join(this.coverDir, `${movie.id}.jpg`);
+          try {
+            if (fs.existsSync(srcCover) && (gen === null || gen === this._gen)) {
+              fs.copyFileSync(srcCover, dstCover);
+              cloned.posterFile = `covers/${movie.id}.jpg`;
+            }
+          } catch (_) {
+            cloned.posterFile = sibling.meta.posterFile;
+          }
+        }
+        return cloned;
+      }
+    }
     let meta = null;
     let lastErr = null;
     let doubanBlocked = false;
@@ -1744,10 +1896,23 @@ class LibraryService {
           for (const c of d) out.push({ ...c, sourceLabel: '豆瓣' });
         } catch (err) { errors.push(`豆瓣：${err.message}`); }
       } else if (pid === 'tmdb' && this.tmdb && this.tmdb.configured) {
-        try {
-          const t = await this.tmdb.search(q);
-          for (const c of t) out.push({ ...c, sourceLabel: 'TMDB' });
-        } catch (err) { errors.push(`TMDB：${err.message}`); }
+        if (movie.parsed && movie.parsed.isSeries) {
+          const tmdbErrs = [];
+          try {
+            const tv = await this.tmdb.search(q, { mediaType: 'tv' });
+            for (const c of tv) out.push({ ...c, mediaType: c.mediaType || 'tv', sourceLabel: 'TMDB' });
+          } catch (err) { tmdbErrs.push(err.message); }
+          try {
+            const mv = await this.tmdb.search(q, { mediaType: 'movie' });
+            for (const c of mv) out.push({ ...c, mediaType: c.mediaType || 'movie', sourceLabel: 'TMDB' });
+          } catch (err) { tmdbErrs.push(err.message); }
+          if (tmdbErrs.length === 2) errors.push(`TMDB：${tmdbErrs[0]}`);
+        } else {
+          try {
+            const t = await this.tmdb.search(q, { mediaType: 'movie' });
+            for (const c of t) out.push({ ...c, mediaType: c.mediaType || 'movie', sourceLabel: 'TMDB' });
+          } catch (err) { errors.push(`TMDB：${err.message}`); }
+        }
       } else if (pid === 'omdb' && this.omdb && this.omdb.configured) {
         try {
           const o = await this.omdb.search(q);
@@ -1772,7 +1937,7 @@ class LibraryService {
     const seen = new Set();
     const unique = [];
     for (const c of out) {
-      const k = `${c.source}:${c.id}`;
+      const k = `${c.source}:${c.mediaType || ''}:${c.id}`;
       if (seen.has(k)) continue;
       seen.add(k);
       unique.push(c);
@@ -1784,24 +1949,26 @@ class LibraryService {
     const movie = this.getMovie(movieId);
     if (!candidate || !candidate.source || candidate.id === undefined || candidate.id === null) throw new Error('无效的候选影片');
     const oldMeta = movie.meta || null;
+    const now = nowIso();
     let meta;
     if (candidate.source === 'douban') {
       const detail = await this.douban.getDetail(String(candidate.id), { useCache: false });
-      meta = { ...detail, matchedBy: 'douban', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+      meta = { ...detail, matchedBy: 'douban', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: now };
     } else if (candidate.source === 'tmdb') {
       if (!this.tmdb || !this.tmdb.configured) throw new Error('未配置 TMDB API Key');
-      const detail = await this.tmdb.getDetail(String(candidate.id));
-      meta = { ...detail, matchedBy: 'tmdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+      const mediaType = candidate.mediaType || (movie.parsed?.isSeries ? 'tv' : 'movie');
+      const detail = await this.tmdb.getDetail(String(candidate.id), { mediaType });
+      meta = { ...detail, matchedBy: 'tmdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: now };
     } else if (candidate.source === 'omdb') {
       if (!this.omdb || !this.omdb.configured) throw new Error('未配置 OMDb API Key');
       const detail = await this.omdb.getDetail(String(candidate.id));
-      meta = { ...detail, matchedBy: 'omdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+      meta = { ...detail, matchedBy: 'omdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: now };
     } else if (candidate.source === 'tvmaze') {
       const detail = await this.tvmaze.getDetail(String(candidate.id));
-      meta = { ...detail, matchedBy: 'tvmaze', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+      meta = { ...detail, matchedBy: 'tvmaze', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: now };
     } else if (candidate.source === 'imdb') {
       const baseMeta = toImdbMeta(candidate, movie.parsed || {});
-      meta = { ...baseMeta, matchedBy: 'imdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: nowIso() };
+      meta = { ...baseMeta, matchedBy: 'imdb', matchedQuery: candidate.title || String(candidate.id), confidence: 1, titleSim: 1, manual: true, matchedAt: now };
     } else {
       throw new Error(`不支持的元数据源：${candidate.source}`);
     }
@@ -1809,7 +1976,32 @@ class LibraryService {
     movie.meta = meta;
     movie.status = 'ready';
     movie.error = null;
-    movie.updatedAt = nowIso();
+    movie.updatedAt = now;
+    if (movie.parsed && movie.parsed.isSeries && movie.parsed.seriesKey) {
+      const srcCover = meta.posterFile ? path.join(this.dataDir, meta.posterFile) : null;
+      const hasSrcCover = Boolean(srcCover && fs.existsSync(srcCover));
+      for (const sib of Object.values(this.library.movies)) {
+        if (!sib || sib.id === movie.id) continue;
+        if (!sib.parsed || !sib.parsed.isSeries || sib.parsed.seriesKey !== movie.parsed.seriesKey) continue;
+        const sibMeta = { ...meta, sharedFromSeries: true, matchedAt: now };
+        const dstCover = path.join(this.coverDir, `${sib.id}.jpg`);
+        if (hasSrcCover) {
+          try {
+            fs.copyFileSync(srcCover, dstCover);
+            sibMeta.posterFile = `covers/${sib.id}.jpg`;
+          } catch (_) {
+            sibMeta.posterFile = meta.posterFile;
+          }
+        } else {
+          sibMeta.posterFile = null;
+          try { if (fs.existsSync(dstCover)) fs.unlinkSync(dstCover); } catch (_) { /* ignore */ }
+        }
+        sib.meta = sibMeta;
+        sib.status = 'ready';
+        sib.error = null;
+        sib.updatedAt = now;
+      }
+    }
     this._saveLibrary();
     this.emit('library:updated', { reason: 'rematch' });
     return movie;
@@ -2447,6 +2639,7 @@ class LibraryService {
 
   _hasTargetActiveSubtitle(movie) {
     if (!movie || !movie.sub || !movie.sub.activePath || !fs.existsSync(movie.sub.activePath)) return false;
+    if (movie.sub.status === 'mismatch') return false;
     const wantLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
     if (wantLang === 'any') return true;
     const activeLang = movie.sub.activeLang;
@@ -2496,8 +2689,47 @@ class LibraryService {
     const movie = this.getMovie(movieId);
     const sub = this._ensureSub(movie);
     const hasTargetActive = this._hasTargetActiveSubtitle(movie);
+    if (!hasTargetActive && this._hasMatchingEmbeddedSubtitle(movie)) {
+      const embSub = this._newSubFromEmbedded(movie.subtitleStreams || [], sub.logs || []);
+      if (embSub) {
+        const oldActivePath = sub.activePath || null;
+        const hadSupersededExternal = Boolean(oldActivePath && fs.existsSync(oldActivePath));
+        let disabledPath = null;
+        if (hadSupersededExternal && sub.source && sub.source !== 'local') {
+          disabledPath = this._disableSupersededActiveSubtitle(oldActivePath);
+        }
+        const remainingExternals = movie.path ? this._detectLocalSubtitles(movie.path) : (sub.externalSubtitles || []);
+        const extraLogs = [];
+        if (disabledPath) {
+          extraLogs.push({
+            at: nowIso(),
+            action: 'disable-superseded',
+            message: `检测到匹配的内置字幕轨，已自动停用旧失效外挂字幕：${path.basename(oldActivePath)} → ${path.basename(disabledPath)}`,
+          });
+        } else if (hadSupersededExternal) {
+          extraLogs.push({
+            at: nowIso(),
+            action: 'embedded-switch',
+            message: `已切换至匹配的内置字幕轨，忽略失效/非目标外挂字幕：${path.basename(oldActivePath)}`,
+          });
+        }
+        movie.sub = {
+          ...embSub,
+          externalSubtitles: remainingExternals,
+          logs: [...extraLogs, ...(embSub.logs || [])].slice(0, 50),
+        };
+        movie.updatedAt = nowIso();
+        this._saveLibrary();
+        this.emit('library:updated', { reason: 'subtitle-embedded-match', movieId });
+        return movie;
+      }
+    }
+    const wantLang = normSubtitleLang(this.config.subtitleLang || 'zh-CN');
+    const hasTargetLangFile = Boolean(sub.activePath && fs.existsSync(sub.activePath) && (
+      wantLang === 'any' || !sub.activeLang || sub.activeLang === 'und' || isLangMatch(sub.activeLang, wantLang)
+    ));
     if (alignMode === 'subtitle-only') {
-      if (hasTargetActive) {
+      if (hasTargetActive || hasTargetLangFile) {
         if (sub.status === 'aligned' || sub.status === 'calibrated') return movie;
         return this._quickMatchSubtitle(movie);
       }
@@ -2507,7 +2739,7 @@ class LibraryService {
       }
       return updated;
     }
-    if (hasTargetActive) return this._alignCurrentSubtitle(movie);
+    if (hasTargetActive || hasTargetLangFile) return this._alignCurrentSubtitle(movie);
     return this._searchAndApplyTop(movieId, { alignAfter: true });
   }
 
@@ -2588,6 +2820,31 @@ class LibraryService {
     return toVtt(parsed.cues);
   }
 
+  async getEmbeddedVtt(movieId, subIndex = null) {
+    const movie = this.getMovie(movieId);
+    const streams = Array.isArray(movie.subtitleStreams) ? movie.subtitleStreams : [];
+    const textStreams = streams.filter((s) => s && s.isText && !s.isBitmap);
+    if (!textStreams.length) throw new Error('该影片没有可预览的内置文本字幕轨');
+    let stream = null;
+    if (subIndex !== null && subIndex !== undefined && subIndex !== '') {
+      const idx = Number(subIndex);
+      stream = textStreams.find((s) => s.subIndex === idx) || null;
+    }
+    if (!stream) {
+      stream = textStreams.find((s) => this._isEmbeddedStreamTargetMatch(s)) || textStreams[0];
+    }
+    if (!this.ffmpegPath) throw new Error('未找到 ffmpeg，无法读取内置字幕轨');
+    const extracted = await extractEmbeddedSubtitle(this.ffmpegPath, movie.path, stream.subIndex, { codec: stream.codec });
+    const parsed = parseSubtitle(extracted.text, extracted.ext.slice(1));
+    return {
+      vtt: toVtt(parsed.cues),
+      subIndex: stream.subIndex,
+      langCode: stream.langCode || 'und',
+      langLabel: stream.langLabel || langLabel(stream.langCode || 'und'),
+      title: stream.title || '',
+    };
+  }
+
   alignAllStart({ ids = null, auto = false, mode = null } = {}) {
     if (this._alignPromise) return this.getJobsStatus().align;
     const explicit = Array.isArray(ids);
@@ -2597,7 +2854,7 @@ class LibraryService {
     const queue = explicit ? ids.filter((id) => this.library.movies[id]) : this.listMovies().map((m) => m.id);
     const missingCount = queue.filter((id) => {
       const m = this.library.movies[id];
-      return m && !isCameraClipMovie(m) && !this._hasTargetActiveSubtitle(m);
+      return m && !isCameraClipMovie(m) && !this._hasTargetActiveSubtitle(m) && !this._hasMatchingEmbeddedSubtitle(m);
     }).length;
     const job = {
       type: 'align',
@@ -2653,7 +2910,7 @@ class LibraryService {
           const id = job.queue[job.downloadIndex];
           const movie = this.library.movies[id];
           if (!movie || isCameraClipMovie(movie)) continue;
-          if (this._hasTargetActiveSubtitle(movie)) continue;
+          if (this._hasTargetActiveSubtitle(movie) || this._hasMatchingEmbeddedSubtitle(movie)) continue;
           const title = movie.parsed?.cleanTitle || movie.parsed?.rawStem || movie.filename;
           job.current = `配字幕 · ${title}`;
           job.updatedAt = nowIso();
@@ -2743,7 +3000,7 @@ class LibraryService {
       job.status = 'done'; job.paused = false; job.current = null; job.finishedAt = nowIso(); job.updatedAt = job.finishedAt;
       job.message = alignMode === 'subtitle-only'
         ? `极速配字幕完成：🔵 已配字幕 ${job.matched || 0} 部${job.aligned || job.calibrated ? `（已有 🟢${job.aligned || 0} 🟡${job.calibrated || 0}）` : ''}${job.mismatch ? `，🔴 时长异常 ${job.mismatch} 部` : ''}${job.none ? `，⚪ 缺字幕 ${job.none} 部` : ''}`
-        : `字幕完成：🟢 已对齐 ${job.aligned || 0} 部，🟡 已校准 ${job.calibrated || 0} 部${job.mismatch ? `，🔴 疑似不匹配 ${job.mismatch} 部` : ''}${job.none ? `，⚪ 缺字幕 ${job.none} 部` : ''}`;
+        : `字幕完成：🟢 已对齐 ${job.aligned || 0} 部，🟡 已校准 ${job.calibrated || 0} 部${job.matched ? `，🔵 内置已匹配 ${job.matched} 部` : ''}${job.mismatch ? `，🔴 疑似不匹配 ${job.mismatch} 部` : ''}${job.none ? `，⚪ 缺字幕 ${job.none} 部` : ''}`;
       this.lastAlign = this._publicJob(job);
       this.alignJob = null;
       try { fs.unlinkSync(this.alignJobPath); } catch (_) { /* ignore */ }
@@ -2945,10 +3202,16 @@ class LibraryService {
     const m = normAlignMode(mode);
     const wanted = m === 'subtitle-only' ? ['none', 'unchecked'] : ['none', 'unchecked', 'matched'];
     return this.listMovies()
-      .filter((movie) => !isCameraClipMovie(movie) && (
-        wanted.includes((movie.sub && movie.sub.status) || 'none')
-        || !this._hasTargetActiveSubtitle(movie)
-      ))
+      .filter((movie) => {
+        if (isCameraClipMovie(movie)) return false;
+        const st = (movie.sub && movie.sub.status) || 'none';
+        const hasEmb = this._hasMatchingEmbeddedSubtitle(movie);
+        if (st === 'matched' && movie.sub && movie.sub.source === 'embedded') return false;
+        if (st === 'mismatch') {
+          return hasEmb || Boolean(movie.sub && movie.sub.langMatchesTarget === false);
+        }
+        return wanted.includes(st) || (!this._hasTargetActiveSubtitle(movie) && !hasEmb);
+      })
       .map((movie) => movie.id);
   }
 
@@ -3036,7 +3299,7 @@ class LibraryService {
           if (!alignDone || alignDone.status !== 'done') throw new Error(`字幕对轴阶段失败：${(alignDone && alignDone.error) || '未知错误'}`);
           job.message = alignMode === 'subtitle-only'
             ? `极速配字幕完成：🔵 已配字幕 ${alignDone.matched || 0} 部${alignDone.mismatch ? `，🔴 时长异常 ${alignDone.mismatch} 部` : ''}${alignDone.none ? `，⚪ 缺字幕 ${alignDone.none} 部` : ''}`
-            : `字幕完成：🟢 已对齐 ${alignDone.aligned || 0} 部，🟡 已校准 ${alignDone.calibrated || 0} 部${alignDone.mismatch ? `，🔴 疑似不匹配 ${alignDone.mismatch} 部` : ''}${alignDone.none ? `，⚪ 缺字幕 ${alignDone.none} 部` : ''}`;
+            : `字幕完成：🟢 已对齐 ${alignDone.aligned || 0} 部，🟡 已校准 ${alignDone.calibrated || 0} 部${alignDone.matched ? `，🔵 内置已匹配 ${alignDone.matched} 部` : ''}${alignDone.mismatch ? `，🔴 疑似不匹配 ${alignDone.mismatch} 部` : ''}${alignDone.none ? `，⚪ 缺字幕 ${alignDone.none} 部` : ''}`;
         }
         this._setPipelineStage(job, 'align', 'done');
       } else if (job.stages && job.stages[2]) {
@@ -3186,10 +3449,10 @@ class LibraryService {
   }
 
   /** Safely disable a superseded active subtitle by renaming it to `.disabled.bak` (never deleting user data). */
-  _disableSupersededActiveSubtitle(oldActivePath, newFinalPath) {
-    if (!oldActivePath || !newFinalPath) return null;
+  _disableSupersededActiveSubtitle(oldActivePath, newFinalPath = null) {
+    if (!oldActivePath) return null;
     try {
-      if (path.resolve(oldActivePath) === path.resolve(newFinalPath)) return null;
+      if (newFinalPath && path.resolve(oldActivePath) === path.resolve(newFinalPath)) return null;
       if (!fs.existsSync(oldActivePath)) return null;
       let dest = `${oldActivePath}.disabled.bak`;
       if (fs.existsSync(dest)) {
@@ -3567,17 +3830,19 @@ class LibraryService {
 
   // ---------------------------------------------------------------- playback
 
-  launchExternalPlayer(movieId) {
+  async launchExternalPlayer(movieId, { openPathFallback = null } = {}) {
     const movie = this.getMovie(movieId);
     const sub = this._ensureSub(movie);
     const subPath = sub.activePath && fs.existsSync(sub.activePath) ? sub.activePath : null;
-    const info = launchPlayer({
+    const info = await launchPlayer({
       videoPath: movie.path,
       subtitlePath: subPath,
+      customPlayerPath: this.config.externalPlayerPath || '',
       platform: this.platform,
       env: this._options.env || process.env,
       home: this._options.home,
       spawnImpl: this._playerSpawn,
+      openPathFallback,
     });
     movie.lastPlayedAt = nowIso();
     this._saveLibrary();

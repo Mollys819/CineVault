@@ -695,7 +695,7 @@ const driftCues = baseCues.map((c) => ({ ...c, startMs: Math.round(c.startMs / D
 
     // ================================================================ 7. external player (mock spawn) / removeFolder
     t.section('外部播放器（注入 spawn 验证参数，不真正启动进程）');
-    const played = svc2.launchExternalPlayer(B.id);
+    const played = await svc2.launchExternalPlayer(B.id);
     t.ok(['iina', 'vlc', 'mpv', 'default'].includes(played.player), '按优先级选择可用播放器（含系统默认）', played.playerLabel);
     t.ok(spawnCalls.length === 1 && spawnCalls[0].args.includes(V.B), '启动参数包含视频绝对路径');
     t.ok(played.subtitlePath === zhB, '携带当前激活的外挂字幕路径');

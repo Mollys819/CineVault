@@ -132,4 +132,51 @@ t.section('V2 相机/手机流水号文件识别 isNonMovieMediaName');
   }
 }
 
+t.section('V1.3 剧集识别：S01E01 / EP03 / 第05集 / 多集 / 2x03 与电影不误判');
+{
+  const s1 = parseFilename('Breaking.Bad.S01E01.1080p.BluRay.x264.mkv');
+  t.eq(s1.isSeries, true, 'Breaking Bad S01E01 识别为剧集');
+  t.eq(s1.season, 1, 'S01E01 season=1');
+  t.eq(s1.episode, 1, 'S01E01 episode=1');
+  t.eq(s1.episodeTag, 'S01E01', 'S01E01 episodeTag');
+  t.eq(s1.seriesTitle, 'Breaking Bad', 'S01E01 seriesTitle');
+  t.ok(Boolean(s1.seriesKey), 'S01E01 生成 seriesKey');
+
+  const s2 = parseFilename('Breaking.Bad.S01E02.1080p.BluRay.x264.mkv');
+  t.eq(s2.isSeries, true, 'Breaking Bad S01E02 识别为剧集');
+  t.eq(s2.seriesKey, s1.seriesKey, '同剧不同集共享一致的 seriesKey');
+  t.eq(s2.episode, 2, 'S01E02 episode=2');
+
+  const s3 = parseFilename('繁花.EP03.4K.WEB-DL.mp4');
+  t.eq(s3.isSeries, true, '繁花 EP03 识别为剧集');
+  t.eq(s3.episode, 3, 'EP03 episode=3');
+  t.eq(s3.seriesTitle, '繁花', 'EP03 seriesTitle=繁花');
+
+  const s4 = parseFilename('三体.第05集.2023.1080p.mkv');
+  t.eq(s4.isSeries, true, '三体 第05集 识别为剧集');
+  t.eq(s4.episode, 5, '第05集 episode=5');
+  t.eq(s4.seriesTitle, '三体', '第05集 seriesTitle=三体');
+
+  const s5 = parseFilename('Game.of.Thrones.S01E01E02.1080p.mkv');
+  t.eq(s5.isSeries, true, '双集 S01E01E02 识别为剧集');
+  t.eq(s5.season, 1, 'S01E01E02 season=1');
+  t.eq(s5.episode, 1, 'S01E01E02 episode=1');
+  t.eq(s5.episodeEnd, 2, 'S01E01E02 episodeEnd=2');
+
+  const s6 = parseFilename('权力的游戏.第2季第04集.1080p.mkv');
+  t.eq(s6.isSeries, true, '中文 第2季第04集 识别为剧集');
+  t.eq(s6.season, 2, '第2季 season=2');
+  t.eq(s6.episode, 4, '第04集 episode=4');
+
+  const s7 = parseFilename('The.Office.2x03.720p.mkv');
+  t.eq(s7.isSeries, true, '2x03 格式识别为剧集');
+  t.eq(s7.season, 2, '2x03 season=2');
+  t.eq(s7.episode, 3, '2x03 episode=3');
+
+  const m1 = parseFilename('Inception.2010.1080p.BluRay.mkv');
+  t.eq(m1.isSeries, false, '普通电影 Inception 不误判为剧集');
+  const m2 = parseFilename('流浪地球2.2023.4K.mp4');
+  t.eq(m2.isSeries, false, '续集电影 流浪地球2 不误判为剧集');
+}
+
 t.finish();

@@ -3,6 +3,14 @@
 本地 / 外接硬盘电影库的桌面管家：多级智能扫盘、海报墙、免代理刮削（豆瓣 + IMDb 兜底）、中文字幕自动匹配、音轨-字幕自动对轴、一键全流程与可选的 AI 智能助手。
 基于 **Electron 45.8.2**（纯 JavaScript，无任何 C++ 原生模块），支持 **macOS (Apple Silicon)** 与 **Windows x64**。
 
+## v1.3.0 新特性
+
+- **界面全面去重减负**：移除侧栏/顶栏重复操作按钮与冗余统计条，整合「更多 ▾」菜单、可折叠次级筛选抽屉与详情页高级诊断折叠区，优化弹窗与提示层次。
+- **外部播放器可靠唤起与自定义配置**：扩展 macOS / Windows 播放器探测清单，加入启动 300ms 存活检测、候选播放器自动回退与系统默认 `shell.openPath` 兜底；设置页新增「外部视频播放器」配置卡片，可直接手填或浏览选择播放器路径。
+- **内置预览字幕彻底开关与防重叠**：支持关闭字幕、外置字幕、内嵌文本字幕（按需抽提为 WebVTT）三态切换且彻底禁用不弹回；支持底部不透明黑底遮罩（常规/加高）与顶部避让显示，避开画面硬字幕。
+- **内嵌中文字幕抽样识别与优先匹配**：媒体探测升级至 `SUB_PROBE_VERSION = 3`，自动对 `und`/`chi`/`zh` 等无标签或模糊内嵌文本轨进行正文抽样辨识；检测到目标语言内嵌轨时自动解除错配/非目标外挂字幕遮蔽，并在批处理完成回执中汇总 `🔵 内置已匹配 N 部`。
+- **剧集自动分组与选集弹窗**：单季/多季剧集解析兼顾精准防误伤（不误判电影标题中的数字），海报墙自动聚合成剧集合集卡片；点击进入分季选集弹窗，支持直接预览/外播/校准单集，并支持 TMDB TV 重匹配全集元数据同步。
+
 ## v1.2.0 新特性
 
 - **错误语言内置/外挂字幕全识别与“无死角覆盖”**：
@@ -121,8 +129,8 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   CSC_IDENTITY_AUTO_DISCOVERY=false \
   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
   ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ \
-  npm run dist:mac        # dist/CineVault-1.2.0-mac-arm64.dmg（及 .zip）
-npm run dist:win          # dist/CineVault-1.2.0-win-x64.zip 与 CineVault-1.2.0-win-x64-portable.exe
+  npm run dist:mac        # dist/CineVault-1.3.0-mac-arm64.dmg（及 .zip）
+npm run dist:win          # dist/CineVault-1.3.0-win-x64.zip 与 CineVault-1.3.0-win-x64-portable.exe
 npm run checksums         # 扫描 dist/ 当前版本正式产物并生成 dist/SHA256SUMS.txt（发布 Release 时一并上传）
 ```
 

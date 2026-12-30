@@ -245,24 +245,181 @@ function extractYearMatches(s) {
   return out;
 }
 
+const CN_NUM_MAP = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+
+function parseChineseSmallInt(str) {
+  const s = String(str || '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return Number(s);
+  if (s === '十') return 10;
+  if (s.length === 1 && CN_NUM_MAP[s] !== undefined) return CN_NUM_MAP[s];
+  if (s.startsWith('十') && s.length === 2 && CN_NUM_MAP[s[1]] !== undefined) return 10 + CN_NUM_MAP[s[1]];
+  if (s.endsWith('十') && s.length === 2 && CN_NUM_MAP[s[0]] !== undefined) return CN_NUM_MAP[s[0]] * 10;
+  if (s.length === 3 && s[1] === '十' && CN_NUM_MAP[s[0]] !== undefined && CN_NUM_MAP[s[2]] !== undefined) {
+    return CN_NUM_MAP[s[0]] * 10 + CN_NUM_MAP[s[2]];
+  }
+  return null;
+}
+
+function parseSeasonFromDirName(dirName) {
+  const name = String(dirName || '').trim();
+  if (!name) return null;
+  const mEn = /(?:^|[\s._\-\[\(【])(?:season|s)\s*0?(\d{1,2})(?:$|[\s._\-\]\)】])/i.exec(name);
+  if (mEn) {
+    const n = Number(mEn[1]);
+    if (n >= 0 && n <= 99) return n;
+  }
+  const mCn = /第\s*(\d{1,2}|[一二三四五六七八九十两]{1,3})\s*季/.exec(name);
+  if (mCn) {
+    const n = parseChineseSmallInt(mCn[1]);
+    if (n !== null && n >= 0 && n <= 99) return n;
+  }
+  return null;
+}
+
+function isPureSeasonDirName(dirName) {
+  const name = String(dirName || '').trim();
+  if (!name) return false;
+  return /^(?:season\s*\d{1,2}|s\d{1,2}|第\s*(?:\d{1,2}|[一二三四五六七八九十两]{1,3})\s*季)$/i.test(name);
+}
+
+function stripSeasonTokensFromTitle(str) {
+  return String(str || '')
+    .replace(/(?:^|[\s._\-])(?:season\s*\d{1,2}|s0?\d{1,2})(?=$|[\s._\-])/gi, ' ')
+    .replace(/(?:^|[\s._\-])第\s*(?:\d{1,2}|[一二三四五六七八九十两]{1,3})\s*季(?=$|[\s._\-])/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatEpisodeTag(season, episode, episodeEnd = null) {
+  const s = `S${String(Math.max(0, Number(season) || 1)).padStart(2, '0')}`;
+  const e1 = `E${String(Math.max(0, Number(episode) || 0)).padStart(2, '0')}`;
+  if (episodeEnd && Number(episodeEnd) > Number(episode)) {
+    return `${s}${e1}-E${String(Number(episodeEnd)).padStart(2, '0')}`;
+  }
+  return `${s}${e1}`;
+}
+
+function buildSeriesKey(seriesTitle, chineseTitle, englishTitle) {
+  const base = String(chineseTitle || seriesTitle || englishTitle || '')
+    .toLowerCase()
+    .replace(/[\s._\-:：·,，。!！?？'"‘’“”()（）\[\]【】]/g, '');
+  if (base) return base;
+  return String(seriesTitle || '').toLowerCase().trim() || null;
+}
+
 /**
- * Parse a video filename into a cleaned title + year + search queries.
+ * Detect TV series season/episode markers from a normalized filename stem (and optional parent folder path).
+ * Strictly avoids false positives on movies with numbers (2001, 1917, Blade Runner 2049, District 9, Iron Man 3, Ocean's 11).
+ */
+function detectSeriesInfo(stem, dirPath = '') {
+  const s = String(stem || '');
+  const dirParts = String(dirPath || '')
+    .split(/[\\/]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const parentName = dirParts.length ? dirParts[dirParts.length - 1] : '';
+  const grandParentName = dirParts.length >= 2 ? dirParts[dirParts.length - 2] : '';
+  const folderSeason = parseSeasonFromDirName(parentName) ?? parseSeasonFromDirName(grandParentName);
+
+  // 1. S01E02 / S1E2 / S01.E02 / S01_E02 / S01-E02 / S01E01-E02 / S01E01-02 / S01E01E02
+  const reSE = /(?:^|[\s._\-\[\(【])S(\d{1,2})[\s._\-]*E(\d{1,4})(?:(?:[\s._\-]*E|-)(\d{1,4}))?(?=$|[\s._\-\]\)】]|[^0-9A-Za-z])/i;
+  let m = reSE.exec(s);
+  if (m) {
+    const season = Number(m[1]);
+    const episode = Number(m[2]);
+    const episodeEnd = m[3] && Number(m[3]) > episode && Number(m[3]) - episode <= 10 ? Number(m[3]) : null;
+    if (season >= 0 && season <= 99 && episode >= 0 && episode <= 2000) {
+      const markerIdx = m.index + (m[0].length - m[0].replace(/^[\s._\-\[\(【]+/, '').length);
+      return { isSeries: true, season, episode, episodeEnd, markerIndex: markerIdx, parentName, grandParentName };
+    }
+  }
+
+  // 2. 1x02 / 01x02 (require 2-3 digit episode and season 1..50 so resolutions like 1920x1080 or 4x4 never match)
+  const reX = /(?:^|[\s._\-\[\(【])(\d{1,2})[xX](\d{2,3})(?:-(\d{2,3}))?(?=$|[\s._\-\]\)】])/;
+  m = reX.exec(s);
+  if (m) {
+    const season = Number(m[1]);
+    const episode = Number(m[2]);
+    const episodeEnd = m[3] && Number(m[3]) > episode && Number(m[3]) - episode <= 10 ? Number(m[3]) : null;
+    if (season >= 1 && season <= 50 && episode >= 1 && episode <= 999) {
+      const markerIdx = m.index + (m[0].length - m[0].replace(/^[\s._\-\[\(【]+/, '').length);
+      return { isSeries: true, season, episode, episodeEnd, markerIndex: markerIdx, parentName, grandParentName };
+    }
+  }
+
+  // 3. Chinese explicit episode: 第01集 / 第1话 / 第02回 / 第12期 / 第01-02集
+  const reCnEp = /(?:第\s*(\d{1,2}|[一二三四五六七八九十两]{1,3})\s*季[\s._\-]*)?第\s*(\d{1,4})(?:\s*[-~至]\s*(\d{1,4}))?\s*[集话話回期]/;
+  m = reCnEp.exec(s);
+  if (m) {
+    const explicitSeason = m[1] ? parseChineseSmallInt(m[1]) : null;
+    const episode = Number(m[2]);
+    const episodeEnd = m[3] && Number(m[3]) > episode && Number(m[3]) - episode <= 10 ? Number(m[3]) : null;
+    if (episode >= 1 && episode <= 2000) {
+      const sInPrefix = parseSeasonFromDirName(s.slice(0, m.index));
+      const season = explicitSeason ?? sInPrefix ?? folderSeason ?? 1;
+      return { isSeries: true, season, episode, episodeEnd, markerIndex: m.index, parentName, grandParentName };
+    }
+  }
+
+  // 4. EP02 / Ep.02 / Ep 02 / Episode 02 / EP01-02
+  const reEp = /(?:^|[\s._\-\[\(【])(?:episode|ep)[\s._\-]*(\d{1,4})(?:\s*[-~]\s*(?:ep[\s._\-]*)?(\d{1,4}))?(?=$|[\s._\-\]\)】]|[^0-9A-Za-z])/i;
+  m = reEp.exec(s);
+  if (m) {
+    const episode = Number(m[1]);
+    const episodeEnd = m[2] && Number(m[2]) > episode && Number(m[2]) - episode <= 10 ? Number(m[2]) : null;
+    if (episode >= 1 && episode <= 2000) {
+      const markerIdx = m.index + (m[0].length - m[0].replace(/^[\s._\-\[\(【]+/, '').length);
+      const sInPrefix = parseSeasonFromDirName(s.slice(0, markerIdx));
+      const season = sInPrefix ?? folderSeason ?? 1;
+      return { isSeries: true, season, episode, episodeEnd, markerIndex: markerIdx, parentName, grandParentName };
+    }
+  }
+
+  // 5. E02 / E01-E02 ONLY when accompanied by a season folder or season token in prefix (strict to avoid false positives)
+  const reBareE = /(?:^|[\s._\-\[\(【])E(\d{2,4})(?:-E?(\d{2,4}))?(?=$|[\s._\-\]\)】])/i;
+  m = reBareE.exec(s);
+  if (m) {
+    const markerIdx = m.index + (m[0].length - m[0].replace(/^[\s._\-\[\(【]+/, '').length);
+    const sInPrefix = parseSeasonFromDirName(s.slice(0, markerIdx));
+    if (sInPrefix !== null || folderSeason !== null) {
+      const episode = Number(m[1]);
+      const episodeEnd = m[2] && Number(m[2]) > episode && Number(m[2]) - episode <= 10 ? Number(m[2]) : null;
+      if (episode >= 1 && episode <= 2000) {
+        return { isSeries: true, season: sInPrefix ?? folderSeason ?? 1, episode, episodeEnd, markerIndex: markerIdx, parentName, grandParentName };
+      }
+    }
+  }
+
+  return { isSeries: false, season: null, episode: null, episodeEnd: null, markerIndex: -1, parentName, grandParentName };
+}
+
+/**
+ * Parse a video filename (or full path) into a cleaned title + year + search queries + optional TV series metadata.
  * Keeps the original filename stem for subtitle lookup.
  */
-function parseFilename(filename) {
-  const base = path.basename(String(filename || ''));
+function parseFilename(filename, opts = {}) {
+  const rawInput = String(filename || '');
+  const base = path.basename(rawInput);
+  const dirFromInput = /[\\/]/.test(rawInput) ? path.dirname(rawInput) : '';
+  const dirPath = opts.parentDir || opts.dirPath || dirFromInput || '';
   const ext = path.extname(base);
   const rawStem = ext ? base.slice(0, -ext.length) : base;
   let s = stripLeadingAdTags(rawStem.replace(/　/g, ' ').replace(/_/g, ' '));
   s = s.replace(/\s+/g, ' ').trim();
 
+  const seriesInfo = detectSeriesInfo(s, dirPath);
+  const workStr = seriesInfo.isSeries && seriesInfo.markerIndex >= 0
+    ? s.slice(0, seriesInfo.markerIndex).trim()
+    : s;
+
   // Find a release year: choose the last plausible year that leaves a non-empty title in front of it.
   let year = null;
-  let titlePart = s;
-  const yearMatches = extractYearMatches(s);
+  let titlePart = workStr;
+  const yearMatches = extractYearMatches(workStr);
   for (let i = yearMatches.length - 1; i >= 0; i -= 1) {
     const candidate = yearMatches[i];
-    const prefix = s.slice(0, candidate.index);
+    const prefix = workStr.slice(0, candidate.index);
     const prefixClean = stripTechFromTitle(cleanBracketTags(prefix));
     if (/[\p{L}\p{N}]/u.test(prefixClean)) {
       year = candidate.year;
@@ -270,17 +427,52 @@ function parseFilename(filename) {
       break;
     }
   }
+  // For series, year may appear after S01E02 (e.g. "Show S01E01 2023 1080p")
+  if (!year && seriesInfo.isSeries) {
+    const afterYears = extractYearMatches(s.slice(Math.max(0, seriesInfo.markerIndex)));
+    if (afterYears.length) year = afterYears[0].year;
+  }
 
   let title = stripTechFromTitle(cleanBracketTags(titlePart));
+  if (seriesInfo.isSeries) title = stripSeasonTokensFromTitle(title);
   title = stripChineseSuffixTags(title);
   title = stripTechFromTitle(title);
   title = normalizeTitlePunctuation(title);
+
+  // If this is a series whose filename only had "S01E01.mkv" / "第01集.mkv", derive seriesTitle from parent/grandparent folder.
+  if (seriesInfo.isSeries && (!title || !/[\p{L}\p{N}]/u.test(title))) {
+    const folderCandidate = isPureSeasonDirName(seriesInfo.parentName)
+      ? seriesInfo.grandParentName
+      : seriesInfo.parentName;
+    if (folderCandidate) {
+      let ft = stripLeadingAdTags(folderCandidate.replace(/　/g, ' ').replace(/_/g, ' '));
+      const fy = extractYearMatches(ft);
+      if (fy.length) {
+        if (!year) year = fy[fy.length - 1].year;
+        const pfx = ft.slice(0, fy[fy.length - 1].index);
+        if (/[\p{L}\p{N}]/u.test(stripTechFromTitle(cleanBracketTags(pfx)))) ft = pfx;
+      }
+      ft = stripSeasonTokensFromTitle(stripTechFromTitle(cleanBracketTags(ft)));
+      ft = normalizeTitlePunctuation(stripTechFromTitle(stripChineseSuffixTags(ft)));
+      if (ft && /[\p{L}\p{N}]/u.test(ft)) title = ft;
+    }
+  }
+
   // Fallback when over-aggressive tag stripping empties the title.
   if (!title || !/[\p{L}\p{N}]/u.test(title)) {
     title = normalizeTitlePunctuation(stripTechFromTitle(s)) || normalizeTitlePunctuation(s) || rawStem;
   }
   const { queries, chineseTitle, englishTitle } = extractTitleQueries(title);
   if (!queries.length) queries.push(title);
+
+  const isSeries = Boolean(seriesInfo.isSeries);
+  const season = isSeries ? (seriesInfo.season ?? 1) : null;
+  const episode = isSeries ? seriesInfo.episode : null;
+  const episodeEnd = isSeries ? seriesInfo.episodeEnd : null;
+  const episodeTag = isSeries ? formatEpisodeTag(season, episode, episodeEnd) : null;
+  const seriesTitle = isSeries ? title : null;
+  const seriesKey = isSeries ? buildSeriesKey(seriesTitle, chineseTitle, englishTitle) : null;
+
   return {
     rawFilename: base,
     rawStem,
@@ -293,6 +485,13 @@ function parseFilename(filename) {
     chineseTitle,
     englishTitle,
     isChinese: hasCjk(title),
+    isSeries,
+    seriesTitle,
+    season,
+    episode,
+    episodeEnd,
+    episodeTag,
+    seriesKey,
   };
 }
 

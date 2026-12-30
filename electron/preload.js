@@ -4,13 +4,13 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const ALLOWED = new Set([
   'config:get', 'config:update', 'provider:test', 'releaseNotes:get', 'whatsNew:state',
-  'folder:add', 'folder:remove', 'folder:setScanMode', 'dialog:pickFolder',
+  'folder:add', 'folder:remove', 'folder:setScanMode', 'dialog:pickFolder', 'dialog:pickPlayer',
   'library:list', 'library:get', 'library:clear',
   'scan:start', 'scan:pause', 'scan:resume', 'scan:status',
   'scrape:start', 'scrape:pause', 'scrape:resume',
   'rematch:search', 'rematch:apply',
   'subtitle:search', 'subtitle:apply', 'subtitle:align', 'subtitle:searchAndApplyTop',
-  'subtitle:manualShift', 'subtitle:restore', 'subtitle:vtt',
+  'subtitle:manualShift', 'subtitle:restore', 'subtitle:vtt', 'subtitle:embeddedVtt',
   'subtitle:coverage', 'subtitle:disableWrongExternals', 'subtitle:convertT2S',
   'subtitle:extractEmbedded', 'subtitle:opaqueMask',
   'subtitle:remuxSafety', 'subtitle:remux', 'subtitle:remuxRestore', 'subtitle:aiTranslate',

@@ -69,6 +69,7 @@
       subdl: 'Subdl',
       subsource: 'SubSource',
       local: tr('provLocal'),
+      embedded: tr('provEmbedded'),
       'extracted-embedded': tr('provExtracted'),
       'ai-translate': tr('provAiTranslate'),
       douban: tr('provDouban'),
@@ -117,22 +118,32 @@
   function targetSubLang() {
     return (state.config && state.config.subtitleLang) || 'zh-CN';
   }
-  function langMatchesTarget(langCode, target) {
+  function langMatchesTarget(langCode, target, { acceptUnspecifiedChinese = false } = {}) {
     const tgt = target || targetSubLang();
     if (!tgt || tgt === 'any') return true;
     const lc = String(langCode || 'und').toLowerCase();
     if (!lc || lc === 'und') return false;
     const t = String(tgt).toLowerCase();
     if (lc === t) return true;
-    if (t === 'zh-cn') return lc === 'zh-hans' || lc === 'zh-cn' || lc === 'chs';
-    if (t === 'zh-tw') return lc === 'zh-hant' || lc === 'zh-tw' || lc === 'cht';
+    if (t === 'zh-cn') return lc === 'zh-hans' || lc === 'zh-cn' || lc === 'chs' || (acceptUnspecifiedChinese && lc === 'zh');
+    if (t === 'zh-tw') return lc === 'zh-hant' || lc === 'zh-tw' || lc === 'cht' || (acceptUnspecifiedChinese && lc === 'zh');
     return lc.split('-')[0] === t.split('-')[0];
   }
   function wrongEmbeddedTracksOf(m) {
     const streams = Array.isArray(m && m.subtitleStreams) ? m.subtitleStreams : [];
     const tgt = targetSubLang();
     if (!streams.length || tgt === 'any') return [];
-    return streams.filter((s) => s && s.langCode && s.langCode !== 'und' && !langMatchesTarget(s.langCode, tgt));
+    return streams.filter((s) => s && s.langCode && s.langCode !== 'und' && !langMatchesTarget(s.langCode, tgt, { acceptUnspecifiedChinese: true }));
+  }
+  function matchingEmbeddedTracksOf(m) {
+    const streams = Array.isArray(m && m.subtitleStreams) ? m.subtitleStreams : [];
+    const tgt = targetSubLang();
+    if (!streams.length) return [];
+    if (tgt === 'any') return streams.filter(Boolean);
+    return streams.filter((s) => s && s.langCode && s.langCode !== 'und' && langMatchesTarget(s.langCode, tgt, { acceptUnspecifiedChinese: true }));
+  }
+  function isEmbeddedMatched(m) {
+    return Boolean(m && m.sub && (m.sub.embeddedMatch || m.sub.source === 'embedded') && !m.sub.activePath);
   }
   function subLangDisplay(code) {
     const map = {
@@ -233,6 +244,10 @@
     folder: '',
     sort: 'added',
     query: '',
+    filterDrawerOpen: false,
+    topMoreOpen: false,
+    seriesKey: null,
+    seriesReturnKey: null,
     detailId: null,
     detailMovie: null,
     detailExpanded: false,
@@ -293,7 +308,6 @@
       const movies = await invoke('library:list');
       state.movies = Array.isArray(movies) ? movies : [];
       renderSidebar();
-      renderStats();
       renderTabs();
       renderFilterOptions();
       renderGrid();
@@ -301,8 +315,10 @@
         const fresh = state.movies.find((m) => m.id === state.detailId);
         if (fresh) {
           state.detailMovie = fresh;
-          if (!state.rematch) renderModals({ keepScroll: true });
+          if (!state.rematch && !state.preview) renderModals({ keepScroll: true });
         }
+      } else if (state.seriesKey && !state.preview && !state.rematch) {
+        renderModals({ keepScroll: true });
       }
     } catch (err) {
       console.error('[CineVault] refreshLibrary failed', err);
@@ -373,11 +389,12 @@
   function renderSidebar() {
     const cfg = state.config;
     const c = computeCounts();
+    const entriesCount = buildPosterEntries(state.movies).length;
     const navCount = $('#nav-count');
-    if (navCount) navCount.textContent = String(c.total);
+    if (navCount) navCount.textContent = String(entriesCount);
     const ver = $('#version-label');
     if (ver) {
-      const verNum = (cfg && cfg.version) || (state.info && state.info.version) || '1.2.0';
+      const verNum = (cfg && cfg.version) || (state.info && state.info.version) || '1.3.0';
       ver.textContent = tr('whatsNewLink', { version: verNum });
       ver.title = tr('whatsNewTitle');
     }
@@ -385,18 +402,13 @@
     if (modeSel) modeSel.value = currentAlignMode();
     const host = $('#side-stats');
     if (host) {
-      const pct = c.total ? Math.round((c.scraped / c.total) * 100) : 0;
+      const ready = c.aligned + c.calibrated + c.matched;
+      const pct = c.total ? Math.round((ready / c.total) * 100) : 0;
       host.innerHTML = `
-        <div class="ss-title">${esc(tr('sideStatsScrapeTitle'))}</div>
-        <div class="ss-row"><span>${esc(tr('sideStatsScrapedTotal'))}</span><b>${c.scraped} / ${c.total}</b></div>
-        <div class="ss-bar"><i style="width:${pct}%"></i></div>
-        <div class="ss-title" style="margin-top:5px">${esc(tr('sideStatsAlignTitle'))}</div>
-        <div class="ss-row"><span><i class="ss-dot" style="background:#3dd598"></i>🟢 ${esc(tr('statusAlignedLabel'))}</span><b>${c.aligned}</b></div>
-        <div class="ss-row"><span><i class="ss-dot" style="background:#f4c552"></i>🟡 ${esc(tr('statusCalibratedLabel'))}</span><b>${c.calibrated}</b></div>
-        ${c.matched ? `<div class="ss-row"><span><i class="ss-dot" style="background:#4ea8ff"></i>🔵 ${esc(tr('statusMatchedLabel'))}</span><b>${c.matched}</b></div>` : ''}
-        <div class="ss-row"><span><i class="ss-dot" style="background:#ff6b76"></i>🔴 ${esc(tr('statusMismatchLabel'))}</span><b>${c.mismatch}</b></div>
-        <div class="ss-row"><span><i class="ss-dot" style="background:#8891a5"></i>⚪ ${esc(tr('statusNoneLabel'))}</span><b>${c.none}</b></div>
-        ${c.unchecked ? `<div class="ss-row"><span><i class="ss-dot" style="background:#74a9ff"></i>⏳ ${esc(tr('statusUncheckedLabel'))}</span><b>${c.unchecked}</b></div>` : ''}
+        <div class="side-stats-compact">
+          <div>${esc(tr('sideStatsCompact', { items: entriesCount, files: c.total, ready }))}</div>
+          <div class="ss-bar"><i style="width:${pct}%"></i></div>
+        </div>
       `;
     }
     renderActionButtons();
@@ -435,55 +447,26 @@
 
   function renderActionButtons() {
     const pipe = state.jobs.pipeline || { status: 'idle' };
-    const ps = $('#btn-pipeline'); const pt = $('#btn-top-pipeline');
-    const pipeText = pipe.status === 'paused' ? tr('btnPipelineResume', { stage: pipe.stageLabel || '' }) : (pipe.status === 'running' ? tr('btnPipelineRunning', { stage: pipe.stageLabel || tr('stageInProgress') }) : tr('btnPipeline'));
-    const pipeTopText = pipe.status === 'paused' ? tr('btnPipelineTopResume', { stage: pipe.stageLabel || '' }) : (pipe.status === 'running' ? tr('btnPipelineTopRunning', { stage: pipe.stageLabel || tr('stagePipelineInProgress') }) : tr('btnPipeline'));
+    const ps = $('#btn-pipeline');
+    const pipeText = pipe.status === 'paused' ? tr('btnPipelineResume', { stage: pipe.stageLabel || '' }) : (pipe.status === 'running' ? tr('btnPipelineRunning', { stage: pipe.stageLabel || tr('stageInProgress') }) : tr('btnPipelineShort'));
     if (ps) { ps.textContent = pipeText; ps.disabled = false; }
-    if (pt) { pt.textContent = pipeTopText; pt.disabled = false; }
     const scan = state.jobs.scan || { status: 'idle' };
     const scrape = state.jobs.scrape || { status: 'idle' };
     const align = state.jobs.align || { status: 'idle' };
     const fastOnly = currentAlignMode() === 'subtitle-only';
     const map = [
-      ['#btn-scan', '#btn-top-scan', scan, tr('btnScanIdle'), tr('btnScanResume'), tr('btnScanRunning'), tr('btnScanTopIdle')],
-      ['#btn-scrape', '#btn-top-scrape', scrape, tr('btnScrapeIdle'), tr('btnScrapeResume'), tr('btnScrapeRunning'), tr('btnScrapeIdle')],
-      ['#btn-align-all', '#btn-top-align', align, fastOnly ? tr('btnAlignFastIdle') : tr('btnAlignStdIdle'), fastOnly ? tr('btnAlignFastResume') : tr('btnAlignStdResume'), fastOnly ? tr('btnAlignFastRunning') : tr('btnAlignStdRunning'), fastOnly ? tr('btnAlignFastTopIdle') : tr('btnAlignStdTopIdle')],
+      ['#btn-scan', scan, tr('btnScanTopIdle'), tr('btnScanResume'), tr('btnScanRunning'), '⟳'],
+      ['#btn-scrape', scrape, tr('btnScrapeIdle'), tr('btnScrapeResume'), tr('btnScrapeRunning'), '✦'],
+      ['#btn-top-align', align, fastOnly ? tr('btnAlignFastTopIdle') : tr('btnAlignStdTopIdle'), fastOnly ? tr('btnAlignFastResume') : tr('btnAlignStdResume'), fastOnly ? tr('btnAlignFastRunning') : tr('btnAlignStdRunning'), '◎'],
     ];
-    for (const [sideSel, topSel, job, idleSide, pausedText, runningText, idleTop] of map) {
-      const side = $(sideSel);
-      const top = $(topSel);
+    for (const [sel, job, idleText, pausedText, runningText, ico] of map) {
+      const btn = $(sel);
+      if (!btn) continue;
       const paused = job.status === 'paused';
       const running = job.status === 'running';
-      if (side) {
-        side.textContent = paused ? `▶ ${pausedText}` : (running ? `… ${runningText}` : `${sideSel === '#btn-scan' ? '⟳' : (sideSel === '#btn-scrape' ? '✦' : '◎')} ${idleSide}`);
-        side.disabled = false;
-      }
-      if (top) {
-        top.textContent = paused ? `▶ ${pausedText}` : (running ? `${runningText}` : `${topSel === '#btn-top-scan' ? '⟳' : (topSel === '#btn-top-scrape' ? '✦' : '◎')} ${idleTop}`);
-        top.disabled = false;
-      }
+      btn.textContent = paused ? `▶ ${pausedText}` : (running ? `${runningText}` : `${ico} ${idleText}`);
+      btn.disabled = false;
     }
-  }
-
-  function renderStats() {
-    const c = computeCounts();
-    const host = $('#stat-row');
-    if (!host) return;
-    const cards = [
-      { key: 'all', top: tr('statTotal'), num: c.total, sub: tr('statSubTotal', { n: state.config ? state.config.folders.length : 0 }) },
-      { key: 'scraped', top: tr('statScraped'), num: c.scraped, sub: tr('statSubScraped', { pct: c.total ? Math.round((c.scraped / c.total) * 100) : 0 }) },
-      { key: 'aligned', top: tr('statAligned'), num: c.aligned, sub: tr('statSubAligned') },
-      { key: 'calibrated', top: tr('statCalibrated'), num: c.calibrated, sub: tr('statSubCalibrated') },
-      { key: 'mismatch', top: tr('statMismatch'), num: c.mismatch, sub: c.mismatch ? tr('statSubMismatch') : tr('statSubMismatchOk') },
-      { key: 'none', top: tr('statNone'), num: c.none, sub: c.matched ? tr('statSubNoneMatched', { n: c.matched }) : (c.unchecked ? tr('statSubNoneUnchecked', { n: c.unchecked }) : tr('statSubNoneIdle')) },
-    ];
-    host.innerHTML = cards.map((k) => `
-      <button class="stat-card ${state.statusFilter === k.key ? 'active' : ''}" data-status="${k.key}" title="${esc(k.sub)}">
-        <span class="sc-glow"></span>
-        <div class="sc-top">${esc(k.top)}</div>
-        <div class="sc-num">${k.num}</div>
-        <div class="sc-sub">${esc(k.sub)}</div>
-      </button>`).join('');
   }
 
   function countForFilter(key) {
@@ -544,9 +527,27 @@
     yearSel.value = state.year;
     folderSel.value = state.folder;
     sortSel.value = state.sort;
+    updateFilterBadge();
+  }
+
+  function updateFilterBadge() {
+    const count = [state.sublangFilter, state.genre, state.year, state.folder].filter(Boolean).length;
+    const badge = $('#filter-active-badge');
+    if (badge) {
+      badge.textContent = String(count);
+      badge.classList.toggle('hidden', count === 0);
+    }
+    const btn = $('#btn-toggle-filters');
+    if (btn) {
+      btn.classList.toggle('active', Boolean(state.filterDrawerOpen || count > 0));
+      btn.setAttribute('aria-expanded', state.filterDrawerOpen ? 'true' : 'false');
+    }
+    const drawer = $('#filter-drawer');
+    if (drawer) drawer.classList.toggle('hidden', !state.filterDrawerOpen);
   }
 
   function renderActiveFilters() {
+    updateFilterBadge();
     const host = $('#active-filters');
     if (!host) return;
     const chips = [];
@@ -574,10 +575,79 @@
     host.innerHTML = chips.map((c) => `<span class="chip">${esc(c.label)}<button data-clear-filter="${c.key}" title="${esc(tr('chipRemoveFilter'))}">✕</button></span>`).join('');
   }
 
-  // ------------------------------------------------------------------ filtering / grid
+  // ------------------------------------------------------------------ filtering / grid / TV series grouping
+  function seriesKeyOf(m) {
+    return (m && m.parsed && m.parsed.isSeries && m.parsed.seriesKey) ? String(m.parsed.seriesKey) : '';
+  }
+  function sortEpisodes(list) {
+    return list.slice().sort((a, b) => {
+      const sa = Number(a && a.parsed && a.parsed.season) || 9999;
+      const sb = Number(b && b.parsed && b.parsed.season) || 9999;
+      if (sa !== sb) return sa - sb;
+      const ea = Number(a && a.parsed && a.parsed.episode) || 9999;
+      const eb = Number(b && b.parsed && b.parsed.episode) || 9999;
+      if (ea !== eb) return ea - eb;
+      return String(a && a.filename || '').localeCompare(String(b && b.filename || ''), currentUiLang(), { numeric: true });
+    });
+  }
+  function seriesTitleOf(episodes) {
+    for (const ep of episodes) {
+      if (ep && ep.meta && ep.meta.title) return ep.meta.title;
+    }
+    for (const ep of episodes) {
+      if (ep && ep.parsed && ep.parsed.seriesTitle) return ep.parsed.seriesTitle;
+    }
+    return episodes.length ? movieTitle(episodes[0]) : tr('unnamedMovie');
+  }
+  function seriesEpisodesAll(seriesKey) {
+    if (!seriesKey) return [];
+    return sortEpisodes(state.movies.filter((m) => seriesKeyOf(m) === seriesKey));
+  }
+  function buildPosterEntries(list) {
+    const allCounts = new Map();
+    for (const m of state.movies) {
+      const sk = seriesKeyOf(m);
+      if (sk) allCounts.set(sk, (allCounts.get(sk) || 0) + 1);
+    }
+    const entries = [];
+    const seriesMap = new Map();
+    for (const m of list) {
+      const sk = seriesKeyOf(m);
+      if (sk && (allCounts.get(sk) || 0) >= 2) {
+        let bucket = seriesMap.get(sk);
+        if (!bucket) {
+          bucket = { kind: 'series', seriesKey: sk, episodes: [] };
+          seriesMap.set(sk, bucket);
+          entries.push(bucket);
+        }
+        bucket.episodes.push(m);
+      } else {
+        entries.push({ kind: 'movie', movie: m });
+      }
+    }
+    for (const e of entries) {
+      if (e.kind !== 'series') continue;
+      e.episodes = sortEpisodes(e.episodes);
+      e.rep = e.episodes.find((ep) => ep.meta && ep.meta.posterFile)
+        || e.episodes.find((ep) => isScraped(ep))
+        || e.episodes[0];
+      e.title = seriesTitleOf(e.episodes);
+      const seasons = new Set(e.episodes.map((ep) => Number(ep && ep.parsed && ep.parsed.season) || 0).filter((n) => n > 0));
+      e.seasonCount = seasons.size;
+      e.readyCount = e.episodes.filter((ep) => {
+        const st = subStatusOf(ep);
+        return st === 'aligned' || st === 'calibrated' || st === 'matched';
+      }).length;
+      e.mismatchCount = e.episodes.filter((ep) => subStatusOf(ep) === 'mismatch').length;
+    }
+    return entries;
+  }
+
   function haystack(m) {
     const parts = [
-      m.filename, ...((m.parsed && m.parsed.queries) || []), m.parsed && m.parsed.cleanTitle, m.parsed && m.parsed.rawStem,
+      m.filename, ...((m.parsed && m.parsed.queries) || []),
+      m.parsed && m.parsed.cleanTitle, m.parsed && m.parsed.rawStem,
+      m.parsed && m.parsed.seriesTitle, m.parsed && m.parsed.episodeTag,
     ];
     if (m.meta) {
       parts.push(m.meta.title, m.meta.originalTitle, m.meta.year, m.meta.intro, m.meta.countries && m.meta.countries.join(' '));
@@ -650,49 +720,56 @@
 
   function cardHtml(m) {
     const title = movieTitle(m);
-    const orig = movieOrig(m);
     const year = movieYear(m);
-    const genres = ((m.meta && m.meta.genres) || []).slice(0, 2).join(' / ');
     const st = subStatusOf(m);
     const sm = statusMeta(st);
     const url = posterUrl(m);
-    const scraped = isScraped(m);
     const rating = m.meta && m.meta.rating ? `★ ${Number(m.meta.rating).toFixed(1)}` : '';
-    const alert = st === 'mismatch'
-      ? `<div class="poster-alert">${esc(tr('cardSuggestSwap'))}</div>`
-      : (!scraped ? `<div class="poster-unscraped">${esc(tr('cardUnscraped'))}</div>` : '');
-    const wrongEmb = wrongEmbeddedTracksOf(m);
-    const langTags = [];
-    if (wrongEmb.length) {
-      const langs = Array.from(new Set(wrongEmb.map((s) => subLangDisplay(s.langCode)))).slice(0, 2).join('/');
-      langTags.push(`<span class="poster-lang-tag warn" title="${esc(tr('cardWrongEmbTitle'))}">${esc(tr('cardEmbWrong', { langs }))}</span>`);
-    } else if (Array.isArray(m.subtitleStreams) && m.subtitleStreams.length) {
-      langTags.push(`<span class="poster-lang-tag">${esc(tr('cardEmbCount', { n: m.subtitleStreams.length }))}</span>`);
-    }
-    if (m.sub && m.sub.activePath && m.sub.activeLang && m.sub.activeLang !== 'und') {
-      const ok = langMatchesTarget(m.sub.activeLang);
-      langTags.push(`<span class="poster-lang-tag ${ok ? 'ok' : 'warn'}">${esc(tr('cardExtLang', { lang: subLangDisplay(m.sub.activeLang) }))}</span>`);
-    }
-    if (m.sub && m.sub.isOpaqueMask) {
-      langTags.push(`<span class="poster-lang-tag mask">${esc(tr('cardOpaqueMask'))}</span>`);
-    }
-    const langRow = langTags.length ? `<div class="poster-lang-row">${langTags.join('')}</div>` : '';
-    const metaLine = [year || tr('cardYearUnknown'), m.durationSec ? fmtDurClock(m.durationSec) : '', genres].filter(Boolean).join(' · ');
-    const subline = orig || (m.parsed && m.parsed.rawStem && m.parsed.rawStem !== title ? m.parsed.rawStem : '') || '　';
+    const statusLabel = isEmbeddedMatched(m) ? tr('subMatchedEmbedded') : sm.label;
+    const epTag = m.parsed && m.parsed.isSeries && m.parsed.episodeTag ? m.parsed.episodeTag : '';
+    const metaLine = [year || tr('cardYearUnknown'), epTag, m.durationSec ? fmtDurClock(m.durationSec) : ''].filter(Boolean).join(' · ');
     return `<article class="movie-card" data-id="${esc(m.id)}" tabindex="0" role="button" aria-label="${esc(tr('cardAriaDetail', { title }))}">
       <div class="poster">
         ${placeholderHtml(m)}
         ${url ? `<img src="${esc(url)}" decoding="async" alt="">` : ''}
         ${rating ? `<div class="poster-rating">${esc(rating)}</div>` : ''}
-        ${alert}
-        ${langRow}
-        <div class="poster-status st-${st}">${sm.emoji} ${esc(sm.label)}</div>
-        <div class="card-hover"><span>${esc(tr('cardViewDetail'))}</span></div>
+        <div class="poster-status st-${st}">${sm.emoji} ${esc(statusLabel)}</div>
+        <div class="card-hover"><span>${esc(tr('cardHoverHint'))}</span></div>
       </div>
       <div class="card-body">
         <div class="card-title" title="${esc(title)}">${esc(title)}</div>
         <div class="card-meta">${esc(metaLine)}</div>
-        <div class="card-sub">${esc(subline)}</div>
+      </div>
+    </article>`;
+  }
+
+  function seriesCardHtml(entry) {
+    const rep = entry.rep;
+    const title = entry.title;
+    const year = movieYear(rep);
+    const url = posterUrl(rep);
+    const rating = rep.meta && rep.meta.rating ? `★ ${Number(rep.meta.rating).toFixed(1)}` : '';
+    const total = entry.episodes.length;
+    const ready = entry.readyCount;
+    const pillSt = ready === total && total > 0
+      ? 'aligned'
+      : (entry.mismatchCount > 0 ? 'mismatch' : (ready > 0 ? 'calibrated' : 'none'));
+    const pillEmoji = pillSt === 'aligned' ? '🟢' : (pillSt === 'mismatch' ? '🔴' : (pillSt === 'calibrated' ? '🟡' : '⚪'));
+    const metaParts = [year || tr('cardYearUnknown')];
+    if (entry.seasonCount > 0) metaParts.push(tr('seriesSeasonsCount', { seasons: entry.seasonCount, episodes: total }));
+    else metaParts.push(tr('seriesCountBadge', { n: total }));
+    return `<article class="movie-card is-series" data-series-key="${esc(entry.seriesKey)}" tabindex="0" role="button" aria-label="${esc(tr('cardAriaDetail', { title }))}">
+      <div class="poster">
+        ${placeholderHtml(rep)}
+        ${url ? `<img src="${esc(url)}" decoding="async" alt="">` : ''}
+        <div class="poster-series-badge">📺 ${esc(tr('seriesCountBadge', { n: total }))}</div>
+        ${rating ? `<div class="poster-rating">${esc(rating)}</div>` : ''}
+        <div class="poster-status st-${pillSt}">${pillEmoji} ${esc(tr('seriesSubProgress', { ready, total }))}</div>
+        <div class="card-hover"><span>${esc(tr('cardSeriesHoverHint'))}</span></div>
+      </div>
+      <div class="card-body">
+        <div class="card-title" title="${esc(title)}">${esc(title)}</div>
+        <div class="card-meta">${esc(metaParts.join(' · '))}</div>
       </div>
     </article>`;
   }
@@ -711,6 +788,7 @@
     const empty = $('#empty-state');
     if (!grid || !empty) return;
     const list = filteredMovies();
+    const entries = buildPosterEntries(list);
     renderActiveFilters();
     renderAiSearchBanner();
     if (!state.movies.length) {
@@ -728,7 +806,7 @@
         </div>`;
       return;
     }
-    if (!list.length) {
+    if (!entries.length) {
       grid.innerHTML = '';
       empty.classList.remove('hidden');
       const semEmpty = state.aiSemantic && !state.aiSemantic.loading && !state.aiSemantic.error && Array.isArray(state.aiSemantic.ids) && !state.aiSemantic.ids.length;
@@ -753,7 +831,7 @@
       return;
     }
     empty.classList.add('hidden');
-    grid.innerHTML = list.map(cardHtml).join('');
+    grid.innerHTML = entries.map((e) => (e.kind === 'series' ? seriesCardHtml(e) : cardHtml(e.movie))).join('');
     markLoadedImages(grid);
   }
 
@@ -973,7 +1051,6 @@
     applyStaticI18n();
     renderSidebar();
     renderScanNotice();
-    renderStats();
     renderTabs();
     renderFilterOptions();
     renderActiveFilters();
@@ -982,7 +1059,7 @@
     renderSettings();
     renderQueueDock();
     if (state.view === 'ai') renderAiPanel();
-    if (state.detailMovie || state.clearConfirm || state.whatsNew || state.rematch || state.preview) {
+    if (state.detailMovie || state.seriesKey || state.clearConfirm || state.whatsNew || state.rematch || state.preview) {
       renderModals({ keepScroll: true });
     }
   }
@@ -1165,7 +1242,7 @@
   function updaterCardHtml(cfg) {
     const u = state.updater || {
       status: 'idle',
-      currentVersion: (cfg && cfg.version) || (state.info && state.info.version) || '1.2.0',
+      currentVersion: (cfg && cfg.version) || (state.info && state.info.version) || '1.3.0',
       updateAvailable: false,
     };
     const curVer = u.currentVersion || (cfg && cfg.version) || '—';
@@ -1499,6 +1576,10 @@
       if (!ai.enabled) return `<span class="key-badge unset">${esc(tr('aiSummaryOff'))}</span>`;
       return `<span class="key-badge ${ai.ready ? 'set' : 'unset'}">${esc(ai.ready ? tr('aiSummaryOn') : tr('aiSummaryOnPending'))}</span>`;
     })();
+    const detectedPlayers = Array.isArray(cfg.detectedPlayers) ? cfg.detectedPlayers : [];
+    const detectedPlayersHtml = detectedPlayers.length
+      ? `<div class="player-detected-list"><span>${esc(tr('setPlayerDetected'))}</span>${detectedPlayers.map((p) => `<span class="player-pill" title="${esc(p.command || p.path || '')}">▶ ${esc(p.label || p.name || p.id)}</span>`).join('')}</div>`
+      : `<div class="player-detected-list"><span>${esc(tr('setPlayerNoneDetected'))}</span></div>`;
     root.innerHTML = `
       <section class="card">
         <div class="card-head">
@@ -1507,6 +1588,21 @@
         </div>
         <p class="hint">${tr('foldersHint')}</p>
         ${foldersHtml}
+      </section>
+
+      <section class="card" id="settings-player-card">
+        <div class="card-head">
+          <h2><span class="h-ico">▶</span>${esc(tr('setPlayerTitle'))}</h2>
+          ${cfg.externalPlayerPath ? `<span class="key-badge set">${esc(tr('keyOptSet'))}</span>` : `<span class="key-badge unset">${esc(tr('setPlayerAutoBadge'))}</span>`}
+        </div>
+        <p class="hint">${esc(tr('setPlayerDesc'))}</p>
+        ${detectedPlayersHtml}
+        <div class="key-row">
+          <input class="input" id="external-player-input" type="text" autocomplete="off" spellcheck="false" value="${esc(cfg.externalPlayerPath || '')}" placeholder="${esc(tr('setPlayerPathPlaceholder'))}" aria-label="${esc(tr('setPlayerPathLabel'))}">
+          <button class="btn btn-ghost btn-small" data-settings-action="pick-player">${esc(tr('setPlayerBrowse'))}</button>
+          <button class="btn btn-accent btn-small" data-settings-action="save-player">${esc(tr('setPlayerSave'))}</button>
+          <button class="btn btn-ghost btn-small" data-settings-action="reset-player" ${cfg.externalPlayerPath ? '' : 'disabled'}>${esc(tr('setPlayerReset'))}</button>
+        </div>
       </section>
 
       ${updaterCardHtml(cfg)}
@@ -1566,7 +1662,7 @@
           <div class="k">${esc(tr('envLocalFiles'))}</div><div class="v">${tr('envLocalFilesDesc')}</div>
         </div>
         <div class="card-actions">
-          <button class="btn btn-accent btn-small" id="btn-settings-whats-new" data-settings-action="open-whats-new">${esc(tr('whatsNewReopenBtn', { version: cfg.version || '1.2.0' }))}</button>
+          <button class="btn btn-accent btn-small" id="btn-settings-whats-new" data-settings-action="open-whats-new">${esc(tr('whatsNewReopenBtn', { version: cfg.version || '1.3.0' }))}</button>
           <button class="btn btn-ghost btn-small" data-settings-action="open-data">${esc(tr('envOpenData'))}</button>
           <button class="btn btn-ghost btn-small" data-settings-action="scan-all">${esc(tr('envScanAll'))}</button>
           <button class="btn btn-ghost btn-small" data-settings-action="scrape-missing">${esc(tr('envScrapeMissing'))}</button>
@@ -2058,23 +2154,28 @@
     }
   }
 
-  // ------------------------------------------------------------------ detail / modals
+  // ------------------------------------------------------------------ detail / series / modals
   function renderModals({ keepScroll = true } = {}) {
     const root = $('#modal-root');
     if (!root) return;
     const prevDetail = $('#detail-scroll');
+    const prevSeries = $('#series-scroll');
     const prevRematch = $('#rematch-list');
+    const prevAdvDetails = root.querySelector('details.detail-advanced');
     const prevKinds = state._modalKinds ? state._modalKinds.split('+') : [];
     const detailTop = keepScroll && prevDetail && state.detailRenderId === state.detailId ? prevDetail.scrollTop : 0;
+    const detailAdvOpen = Boolean(keepScroll && prevAdvDetails && prevAdvDetails.open && state.detailRenderId === state.detailId);
+    const seriesTop = keepScroll && prevSeries ? prevSeries.scrollTop : 0;
     const rematchTop = keepScroll && prevRematch ? prevRematch.scrollTop : 0;
     const parts = [];
     if (state.preview) parts.push(previewHtml());
     else if (state.detailMovie && state.detailId) parts.push(detailHtml(state.detailMovie));
+    else if (state.seriesKey) parts.push(seriesModalHtml(state.seriesKey));
     if (state.rematch) parts.push(rematchHtml());
     if (state.clearConfirm) parts.push(clearConfirmHtml());
     if (state.whatsNew) parts.push(whatsNewHtml());
     const kinds = [
-      state.preview ? 'preview' : (state.detailMovie && state.detailId) ? 'detail' : '',
+      state.preview ? 'preview' : (state.detailMovie && state.detailId) ? 'detail' : (state.seriesKey ? 'series' : ''),
       state.rematch ? 'rematch' : '',
       state.clearConfirm ? 'clear' : '',
       state.whatsNew ? 'whatsnew' : '',
@@ -2085,8 +2186,12 @@
     state._modalKinds = kinds.join('+');
     if (!animate) root.querySelectorAll('.modal-backdrop').forEach((el) => el.classList.add('no-anim'));
     state.detailRenderId = state.detailId;
+    const advDetails = root.querySelector('details.detail-advanced');
+    if (advDetails && detailAdvOpen) advDetails.open = true;
     const d = $('#detail-scroll');
     if (d) d.scrollTop = detailTop;
+    const s = $('#series-scroll');
+    if (s) s.scrollTop = seriesTop;
     const r = $('#rematch-list');
     if (r) r.scrollTop = rematchTop;
     markLoadedImages(root);
@@ -2097,12 +2202,29 @@
     }
   }
 
-  async function openDetail(id) {
+  function openSeriesModal(seriesKey) {
+    if (!seriesKey) return;
+    state.seriesKey = seriesKey;
+    state.seriesReturnKey = null;
+    state.detailId = null;
+    state.detailMovie = null;
+    renderModals({ keepScroll: false });
+  }
+  function closeSeriesModal() {
+    state.seriesKey = null;
+    state.seriesReturnKey = null;
+    closeRematchSilent();
+    renderModals();
+  }
+
+  async function openDetail(id, { returnToSeries = null } = {}) {
     try {
       const [movie, remuxSafety] = await Promise.all([
         invoke('library:get', id),
         invoke('subtitle:remuxSafety', id).catch(() => null),
       ]);
+      state.seriesReturnKey = returnToSeries || null;
+      if (returnToSeries) state.seriesKey = null;
       state.detailId = id; state.detailMovie = movie; state.detailExpanded = false;
       state.detailRemuxSafety = remuxSafety;
       state.detailRenderId = null;
@@ -2112,11 +2234,115 @@
     }
   }
   function closeDetail() {
+    const backSeries = state.seriesReturnKey;
     state.detailId = null; state.detailMovie = null; state.detailExpanded = false;
     state.detailRemuxSafety = null;
+    state.seriesReturnKey = null;
     closeRematchSilent();
     cleanupPreviewBlob(); state.preview = null;
+    if (backSeries) state.seriesKey = backSeries;
     renderModals();
+  }
+
+  function seriesModalHtml(seriesKey) {
+    const episodes = seriesEpisodesAll(seriesKey);
+    if (!episodes.length) return '';
+    const rep = episodes.find((ep) => ep.meta && ep.meta.posterFile)
+      || episodes.find((ep) => isScraped(ep))
+      || episodes[0];
+    const title = seriesTitleOf(episodes);
+    const meta = rep.meta || {};
+    const year = movieYear(rep);
+    const url = posterUrl(rep);
+    const rating = meta.rating ? `★ ${Number(meta.rating).toFixed(1)}` : '';
+    const genres = (meta.genres || []).slice(0, 3).join(' / ');
+    const readyCount = episodes.filter((ep) => {
+      const st = subStatusOf(ep);
+      return st === 'aligned' || st === 'calibrated' || st === 'matched';
+    }).length;
+    // Group by season
+    const seasonGroups = new Map();
+    for (const ep of episodes) {
+      const sNum = Number(ep && ep.parsed && ep.parsed.season) || 0;
+      if (!seasonGroups.has(sNum)) seasonGroups.set(sNum, []);
+      seasonGroups.get(sNum).push(ep);
+    }
+    const seasonKeys = Array.from(seasonGroups.keys()).sort((a, b) => {
+      if (a === 0 && b !== 0) return 1;
+      if (b === 0 && a !== 0) return -1;
+      return a - b;
+    });
+    const nonZeroSeasons = seasonKeys.filter((k) => k > 0).length;
+    const countText = nonZeroSeasons > 0
+      ? tr('seriesSeasonsCount', { seasons: nonZeroSeasons, episodes: episodes.length })
+      : tr('seriesCountBadge', { n: episodes.length });
+
+    const seasonsHtml = seasonKeys.map((sNum) => {
+      const eps = sortEpisodes(seasonGroups.get(sNum));
+      const heading = sNum > 0 ? tr('seriesSeasonHeading', { n: sNum }) : tr('seriesSeasonSpecial');
+      const rowsHtml = eps.map((ep) => {
+        const epTag = (ep.parsed && ep.parsed.episodeTag)
+          || (ep.parsed && ep.parsed.episode ? `E${String(ep.parsed.episode).padStart(2, '0')}` : 'EP');
+        const epName = ep.filename || (ep.parsed && ep.parsed.episode ? tr('seriesEpisodeFallback', { n: ep.parsed.episode }) : movieTitle(ep));
+        const st = subStatusOf(ep);
+        const sm = statusMeta(st);
+        const statusText = isEmbeddedMatched(ep) ? tr('subMatchedEmbedded') : sm.label;
+        const dur = ep.durationSec ? fmtDurClock(ep.durationSec) : '';
+        return `<div class="episode-row" data-episode-id="${esc(ep.id)}">
+          <div class="ep-tag">${esc(epTag)}</div>
+          <div class="ep-main">
+            <div class="ep-title" title="${esc(epName)}">${esc(epName)}</div>
+            <div class="ep-meta">
+              <span class="status-pill ${sm.pill}" style="padding:2px 8px;font-size:11px"><span class="sp-dot"></span>${esc(statusText)}</span>
+              ${dur ? `<span>${esc(dur)}</span>` : ''}
+              ${ep.width && ep.height ? `<span>${ep.width}×${ep.height}</span>` : ''}
+            </div>
+          </div>
+          <div class="ep-actions">
+            <button class="btn btn-tiny btn-primary" data-action="series-ep-play" data-id="${esc(ep.id)}">${esc(tr('detailBtnPlayExt'))}</button>
+            <button class="btn btn-tiny btn-ghost" data-action="series-ep-preview" data-id="${esc(ep.id)}">${esc(tr('detailBtnPreview'))}</button>
+            <button class="btn btn-tiny btn-ghost" data-action="series-ep-detail" data-id="${esc(ep.id)}">${esc(tr('seriesBtnDetail'))}</button>
+          </div>
+        </div>`;
+      }).join('');
+      return `<section class="series-season">
+        <h3 class="series-season-title">${esc(heading)} <span style="font-weight:500;color:var(--muted);font-size:11.5px">(${eps.length})</span></h3>
+        <div class="episode-list">${rowsHtml}</div>
+      </section>`;
+    }).join('');
+
+    return `<div class="modal-backdrop" data-modal="series">
+      <div class="modal modal-series" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="modal-scroll" id="series-scroll">
+          <button class="modal-close" data-action="close-series" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('detailCloseAria'))}">✕</button>
+          <div class="series-head">
+            <div class="series-poster">
+              ${placeholderHtml(rep)}
+              ${url ? `<img src="${esc(url)}" alt="${esc(title)}">` : ''}
+            </div>
+            <div class="series-info">
+              <h2>📺 ${esc(title)}</h2>
+              <div class="series-submeta">
+                ${rating ? `<span style="color:var(--amber-2);font-weight:700">${esc(rating)}</span>` : ''}
+                ${year ? `<span>${esc(year)}</span>` : ''}
+                <span>${esc(countText)}</span>
+                <span>${esc(tr('seriesSubProgress', { ready: readyCount, total: episodes.length }))}</span>
+                ${genres ? `<span>${esc(genres)}</span>` : ''}
+              </div>
+              ${meta.intro ? `<p class="series-intro">${esc(meta.intro)}</p>` : ''}
+              <div class="series-actions">
+                <button class="btn btn-small btn-ghost" data-action="series-rematch" data-series-key="${esc(seriesKey)}">${esc(tr('seriesBtnRematch'))}</button>
+                <button class="btn btn-small btn-ghost" data-action="series-scrape-all" data-series-key="${esc(seriesKey)}">${esc(tr('seriesBtnScrapeAll'))}</button>
+                <button class="btn btn-small btn-accent" data-action="series-align-all" data-series-key="${esc(seriesKey)}">${esc(tr('seriesBtnAlignAll'))}</button>
+              </div>
+            </div>
+          </div>
+          <div class="series-body">
+            ${seasonsHtml}
+          </div>
+        </div>
+      </div>
+    </div>`;
   }
 
   // ---------------- What's New modal (SnapStage-style startup & persistent reopen)
@@ -2125,7 +2351,7 @@
       const data = stateData || await invoke('whatsNew:state', currentUiLang());
       if (!data) return;
       state.whatsNew = {
-        version: data.version || (state.config && state.config.version) || '1.2.0',
+        version: data.version || (state.config && state.config.version) || '1.3.0',
         alwaysShow: Boolean(data.alwaysShowWhatsNew),
         notes: Array.isArray(data.notes) ? data.notes : [],
         fromStartup: Boolean(fromStartup),
@@ -2155,9 +2381,9 @@
     if (!wn) return '';
     const notes = wn.notes || [];
     const latest = notes[0] || {
-      version: wn.version || '1.2.0',
+      version: wn.version || '1.3.0',
       date: '',
-      headline: `CineVault v${wn.version || '1.2.0'}`,
+      headline: `CineVault v${wn.version || '1.3.0'}`,
       subtitle: '',
       highlights: [],
     };
@@ -2211,7 +2437,7 @@
     const idx = state.movies.findIndex((m) => m.id === movie.id);
     if (idx >= 0) state.movies[idx] = movie;
     renderModals({ keepScroll: true });
-    renderSidebar(); renderStats(); renderTabs(); renderFilterOptions();
+    renderSidebar(); renderTabs(); renderFilterOptions();
     scheduleRefresh(350);
   }
 
@@ -2266,6 +2492,7 @@
       state.aiSemantic = null;
       state._aiSearchToken = (state._aiSearchToken || 0) + 1;
       state.detailId = null; state.detailMovie = null; state.detailExpanded = false;
+      state.seriesKey = null; state.seriesReturnKey = null;
       closeRematchSilent();
       cleanupPreviewBlob(); state.preview = null;
       state.clearConfirm = false;
@@ -2417,7 +2644,7 @@
 
     const embHtml = streams.length
       ? `<div class="track-list">${streams.map((s) => {
-        const isTarget = langMatchesTarget(s.langCode, tgt);
+        const isTarget = langMatchesTarget(s.langCode, tgt, { acceptUnspecifiedChinese: true });
         const isWrong = s.langCode && s.langCode !== 'und' && !isTarget;
         const rowCls = isWrong ? 'wrong-lang' : (isTarget ? 'target-lang' : '');
         const flags = [];
@@ -2541,9 +2768,11 @@
     const reasonsHtml = st === 'mismatch'
       ? `<div class="reasons"><b>${esc(tr('detailMismatchTitle'))}</b>${reasons.length ? `<ul>${reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}<div style="margin-top:4px">${esc(tr('detailMismatchHint'))}</div></div>`
       : '';
+    const embeddedReady = isEmbeddedMatched(m);
     const subFileLine = active
       ? `${esc(tr('detailSubCurrent'))}<b style="color:#e7e9f0">${esc(activeName)}</b>　·　${esc(providerLabel(sub.source))}${sub.hashMatch ? esc(tr('detailSubCidMatch')) : ''}　·　${esc(sub.storage === 'app-data' ? tr('detailSubStorageApp') : tr('detailSubStorageDir'))}<br><span class="mono" style="font-size:10.5px">${esc(sub.activePath)}</span>${sub.origBackupPath ? `<br>${esc(tr('detailSubOrigBackup'))}<span class="mono" style="font-size:10.5px">${esc(sub.origBackupPath)}</span>` : ''}`
-      : esc(tr('detailSubNoneDesc'));
+      : (embeddedReady ? esc(tr('subEmbeddedReadyNote')) : esc(tr('detailSubNoneDesc')));
+    const statusPillBig = embeddedReady ? tr('subMatchedEmbedded') : sm.big;
     const candidateCount = Array.isArray(sub.candidates) ? sub.candidates.length : 0;
     const isImdbMeta = meta.source === 'imdb' || meta.matchedBy === 'imdb';
     const needsTranslate = latinOnly(meta.title) || latinOnly(meta.intro) || Boolean(meta.translatedByAi && isImdbMeta);
@@ -2578,19 +2807,14 @@
                 <button class="btn btn-ghost" data-action="open-preview">${esc(tr('detailBtnPreview'))}</button>
                 <button class="btn btn-ghost" data-action="rematch-open">${esc(tr('detailBtnRematch'))}</button>
                 <button class="btn btn-ghost" data-action="open-folder">${esc(tr('detailBtnFolder'))}</button>
-                <button class="btn btn-ghost" data-action="subhd">${esc(tr('detailBtnSubhd'))}</button>
-                ${meta.detailUrl ? `<button class="btn btn-ghost" data-action="open-douban">${esc(isImdbMeta ? tr('detailBtnImdb') : tr('detailBtnDouban'))}</button>` : ''}
-                <button class="btn btn-ghost" data-action="ai-guess" title="${esc(tr('detailBtnAiGuessTitle'))}">${esc(tr('detailBtnAiGuess'))}</button>
-                ${needsTranslate ? `<button class="btn btn-ghost" data-action="ai-translate" title="${esc(tr('detailBtnAiTranslateTitle'))}">${esc(meta.translatedByAi ? tr('detailBtnAiRetranslate') : tr('detailBtnAiTranslate'))}</button>` : ''}
               </div>
             </div>
           </div>
 
           <div class="detail-body">
-            ${coveragePanelHtml(m)}
             <section class="panel" id="sub-panel">
               <div class="panel-head">
-                <div class="panel-title">${esc(tr('subPanelTitle'))}</div>
+                <div class="panel-title">${esc(tr('detailQuickSubTitle'))}</div>
                 <div class="panel-actions">
                   <button class="btn btn-tiny btn-ghost" data-action="subtitle-align" title="${esc(tr('subBtnAlignTitle'))}">${esc(tr('subBtnAlign'))}</button>
                   <button class="btn btn-tiny btn-ghost" data-action="subtitle-search" title="${esc(tr('subBtnSearchTitle'))}">${esc(tr('subBtnSearch'))}</button>
@@ -2598,20 +2822,18 @@
                 </div>
               </div>
               <div class="sub-hero">
-                <span class="status-pill ${sm.pill}"><span class="sp-dot"></span>${esc(sm.big)}</span>
+                <span class="status-pill ${sm.pill}"><span class="sp-dot"></span>${esc(statusPillBig)}</span>
                 <div class="sub-summary">${esc(sub.summary || (st === 'none' ? tr('subNoneSummary') : ''))}</div>
               </div>
               <div class="sub-file">${subFileLine}</div>
               ${reasonsHtml}
               ${aiSubCheckHtml(sub, active)}
-              ${st !== 'none' || active ? subMetricsHtml(sub) : ''}
-              ${st !== 'none' || active ? segmentsHtml(sub) : ''}
-              <div class="manual-row">
+              ${active ? `<div class="manual-row">
                 <span class="manual-label">${esc(tr('subManualLabel'))}</span>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.5" ${active ? '' : 'disabled'}>−0.5s</button>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.1" ${active ? '' : 'disabled'}>−0.1s</button>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.1" ${active ? '' : 'disabled'}>+0.1s</button>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.5" ${active ? '' : 'disabled'}>+0.5s</button>
+                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.5">−0.5s</button>
+                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.1">−0.1s</button>
+                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.1">+0.1s</button>
+                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.5">+0.5s</button>
                 <span style="font-size:11.5px;color:var(--faint);margin-left:4px">${esc(tr('subManualHint'))}${Math.abs(Number(sub.manualOffsetSec) || 0) > 0.001 ? esc(tr('subManualCum', { val: fmtSigned(Number(sub.manualOffsetSec), 2) })) : ''}</span>
               </div>
               <div class="split-actions">
@@ -2619,37 +2841,62 @@
                 <span style="font-size:11.5px;color:var(--faint)">${sub.backupPath ? esc(tr('subBackupFile', { file: String(sub.backupPath).split(/[\\/]/).pop() })) : ''}</span>
                 <span class="spacer"></span>
                 <span style="font-size:11.5px;color:var(--faint)">${esc(tr('subAlgoFooter'))}</span>
-              </div>
+              </div>` : ''}
             </section>
 
-            <section class="panel">
+            ${candidateCount ? `<section class="panel">
               <div class="panel-head">
-                <div class="panel-title">${esc(tr('candPanelTitle'))} <span style="font-weight:500;color:var(--faint);font-size:12px">${candidateCount ? esc(tr('candFoundCount', { n: candidateCount })) : ''}</span></div>
+                <div class="panel-title">${esc(tr('candPanelTitle'))} <span style="font-weight:500;color:var(--faint);font-size:12px">${esc(tr('candFoundCount', { n: candidateCount }))}</span></div>
                 <div class="panel-actions">
                   <button class="btn btn-tiny btn-ghost" data-action="open-subhd">${esc(tr('candSearchSubhdBtn', { q: meta.title || (m.parsed && m.parsed.cleanTitle) || '' }))}</button>
                 </div>
               </div>
               ${candidatesHtml(m, sub)}
-            </section>
+            </section>` : ''}
 
-            <section class="panel">
-              <div class="panel-head"><div class="panel-title">${esc(tr('detailLogsTitle'))}</div><span style="font-size:11.5px;color:var(--faint)">${esc(tr('detailLogsHint', { n: Math.min(logs.length, 50) }))}</span></div>
-              <div class="logs">${logsHtml}</div>
-            </section>
-
-            <section class="panel">
-              <div class="panel-head"><div class="panel-title">${esc(tr('detailFileTitle'))}</div>
-                <div class="panel-actions"><button class="btn btn-tiny btn-ghost" data-action="open-folder">${esc(tr('detailShowInFolder'))}</button></div>
+            <details class="detail-advanced">
+              <summary>
+                <span>⚙ ${esc(tr('detailAdvancedTitle'))}</span>
+                <span class="adv-sub">${esc(tr('detailAdvancedHint'))}</span>
+                <span class="adv-caret">▾</span>
+              </summary>
+              <div class="detail-advanced-body">
+                <div class="detail-actions" style="margin-top:0">
+                  <button class="btn btn-tiny btn-ghost" data-action="subhd">${esc(tr('detailBtnSubhd'))}</button>
+                  ${meta.detailUrl ? `<button class="btn btn-tiny btn-ghost" data-action="open-douban">${esc(isImdbMeta ? tr('detailBtnImdb') : tr('detailBtnDouban'))}</button>` : ''}
+                  <button class="btn btn-tiny btn-ghost" data-action="ai-guess" title="${esc(tr('detailBtnAiGuessTitle'))}">${esc(tr('detailBtnAiGuess'))}</button>
+                  ${needsTranslate ? `<button class="btn btn-tiny btn-ghost" data-action="ai-translate" title="${esc(tr('detailBtnAiTranslateTitle'))}">${esc(meta.translatedByAi ? tr('detailBtnAiRetranslate') : tr('detailBtnAiTranslate'))}</button>` : ''}
+                </div>
+                ${coveragePanelHtml(m)}
+                ${(st !== 'none' || active) ? `<section class="panel">${subMetricsHtml(sub)}${segmentsHtml(sub)}</section>` : ''}
+                ${!candidateCount ? `<section class="panel">
+                  <div class="panel-head">
+                    <div class="panel-title">${esc(tr('candPanelTitle'))}</div>
+                    <div class="panel-actions">
+                      <button class="btn btn-tiny btn-ghost" data-action="open-subhd">${esc(tr('candSearchSubhdBtn', { q: meta.title || (m.parsed && m.parsed.cleanTitle) || '' }))}</button>
+                    </div>
+                  </div>
+                  ${candidatesHtml(m, sub)}
+                </section>` : ''}
+                <section class="panel">
+                  <div class="panel-head"><div class="panel-title">${esc(tr('detailLogsTitle'))}</div><span style="font-size:11.5px;color:var(--faint)">${esc(tr('detailLogsHint', { n: Math.min(logs.length, 50) }))}</span></div>
+                  <div class="logs">${logsHtml}</div>
+                </section>
+                <section class="panel">
+                  <div class="panel-head"><div class="panel-title">${esc(tr('detailFileTitle'))}</div>
+                    <div class="panel-actions"><button class="btn btn-tiny btn-ghost" data-action="open-folder">${esc(tr('detailShowInFolder'))}</button></div>
+                  </div>
+                  <div class="info-grid">
+                    <div class="k">${esc(tr('detailKeyPath'))}</div><div class="v"><span class="mono">${esc(m.path)}</span></div>
+                    <div class="k">${esc(tr('detailKeyOrigName'))}</div><div class="v">${esc(m.filename)} <span style="color:var(--faint)">${esc(tr('detailOrigNameKeep'))}</span></div>
+                    <div class="k">${esc(tr('detailKeyCleanTitle'))}</div><div class="v">${esc((m.parsed && m.parsed.cleanTitle) || '—')}${m.parsed && m.parsed.year ? esc(tr('detailYearTag', { year: m.parsed.year })) : esc(tr('detailYearUnknownTag'))}${m.parsed && m.parsed.isChinese ? esc(tr('detailChineseTitleTag')) : ''}</div>
+                    <div class="k">${esc(tr('detailKeyQueries'))}</div><div class="v">${esc(((m.parsed && m.parsed.queries) || []).join('  /  ') || '—')}</div>
+                    <div class="k">${esc(tr('detailKeyTech'))}</div><div class="v">${m.width && m.height ? `${m.width}×${m.height}` : esc(tr('detailResUnknown'))} · ${esc(tr('detailVideoLabel'))} ${esc(m.videoCodec || '—')} · ${esc(tr('detailAudioLabel'))} ${esc(m.audioCodec || '—')} · ${esc(fmtDurClock(m.durationSec))} · ${esc(fmtBytes(m.size))}${m.scanError ? ` · <span style="color:#ffb9a8">${esc(tr('detailScanErr', { err: m.scanError }))}</span>` : ''}</div>
+                    <div class="k">${esc(tr('detailKeyAddedUpdated'))}</div><div class="v">${esc(tr('detailAddedLabel'))} ${esc(fmtDateTime(m.addedAt))} · ${esc(tr('detailUpdatedLabel'))} ${esc(fmtDateTime(m.updatedAt))}${m.lastPlayedAt ? ` · ${esc(tr('detailLastPlayedLabel'))} ${esc(fmtDateTime(m.lastPlayedAt))}` : ''}</div>
+                  </div>
+                </section>
               </div>
-              <div class="info-grid">
-                <div class="k">${esc(tr('detailKeyPath'))}</div><div class="v"><span class="mono">${esc(m.path)}</span></div>
-                <div class="k">${esc(tr('detailKeyOrigName'))}</div><div class="v">${esc(m.filename)} <span style="color:var(--faint)">${esc(tr('detailOrigNameKeep'))}</span></div>
-                <div class="k">${esc(tr('detailKeyCleanTitle'))}</div><div class="v">${esc((m.parsed && m.parsed.cleanTitle) || '—')}${m.parsed && m.parsed.year ? esc(tr('detailYearTag', { year: m.parsed.year })) : esc(tr('detailYearUnknownTag'))}${m.parsed && m.parsed.isChinese ? esc(tr('detailChineseTitleTag')) : ''}</div>
-                <div class="k">${esc(tr('detailKeyQueries'))}</div><div class="v">${esc(((m.parsed && m.parsed.queries) || []).join('  /  ') || '—')}</div>
-                <div class="k">${esc(tr('detailKeyTech'))}</div><div class="v">${m.width && m.height ? `${m.width}×${m.height}` : esc(tr('detailResUnknown'))} · ${esc(tr('detailVideoLabel'))} ${esc(m.videoCodec || '—')} · ${esc(tr('detailAudioLabel'))} ${esc(m.audioCodec || '—')} · ${esc(fmtDurClock(m.durationSec))} · ${esc(fmtBytes(m.size))}${m.scanError ? ` · <span style="color:#ffb9a8">${esc(tr('detailScanErr', { err: m.scanError }))}</span>` : ''}</div>
-                <div class="k">${esc(tr('detailKeyAddedUpdated'))}</div><div class="v">${esc(tr('detailAddedLabel'))} ${esc(fmtDateTime(m.addedAt))} · ${esc(tr('detailUpdatedLabel'))} ${esc(fmtDateTime(m.updatedAt))}${m.lastPlayedAt ? ` · ${esc(tr('detailLastPlayedLabel'))} ${esc(fmtDateTime(m.lastPlayedAt))}` : ''}</div>
-              </div>
-            </section>
+            </details>
           </div>
         </div>
       </div>
@@ -2659,14 +2906,17 @@
   // ---------------- rematch modal
   function rematchHtml() {
     const rm = state.rematch;
-    const movie = state.detailMovie && state.detailMovie.id === rm.movieId ? state.detailMovie : null;
-    const current = movie ? movieTitle(movie) : '';
+    const movie = (state.detailMovie && state.detailMovie.id === rm.movieId ? state.detailMovie : null)
+      || state.movies.find((x) => x.id === rm.movieId) || null;
+    const seriesEps = rm.fromSeriesKey ? seriesEpisodesAll(rm.fromSeriesKey) : [];
+    const current = seriesEps.length ? seriesTitleOf(seriesEps) : (movie ? movieTitle(movie) : '');
+    const modalTitle = rm.isSeries ? tr('rematchSeriesTitle') : tr('rematchTitle');
     return `<div class="modal-backdrop" data-modal="rematch" style="z-index:140">
       <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-label="${esc(tr('rematchAria'))}">
         <div class="modal-scroll">
           <button class="modal-close" data-action="close-rematch" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('rematchCloseAria'))}">✕</button>
           <div class="rematch-head">
-            <h2>${esc(tr('rematchTitle'))}</h2>
+            <h2>${esc(modalTitle)}</h2>
             <p>${tr('rematchCurrentDesc', { current: esc(current || '—') })}</p>
             <div class="rematch-search">
               <input class="input" id="rematch-input" type="search" autocomplete="off" spellcheck="false" value="${esc(rm.query)}" placeholder="${esc(tr('rematchPh'))}">
@@ -2705,11 +2955,23 @@
     }).join('')}</div>`;
   }
 
-  function openRematch(movieId) {
-    const m = state.detailMovie;
-    if (!m || m.id !== movieId) return;
+  function openRematch(movieId, { fromSeriesKey = null } = {}) {
+    const m = (state.detailMovie && state.detailMovie.id === movieId ? state.detailMovie : null)
+      || state.movies.find((x) => x.id === movieId) || null;
+    if (!m) return;
+    const isSeries = Boolean(fromSeriesKey || (m.parsed && m.parsed.isSeries));
+    const initQuery = (m.meta && m.meta.title)
+      || (m.parsed && (m.parsed.seriesTitle || m.parsed.cleanTitle))
+      || '';
     state.rematch = {
-      movieId, query: (m.meta && m.meta.title) || (m.parsed && m.parsed.cleanTitle) || '', results: [], loading: false, error: '', searched: false,
+      movieId,
+      fromSeriesKey: fromSeriesKey || null,
+      isSeries,
+      query: initQuery,
+      results: [],
+      loading: false,
+      error: '',
+      searched: false,
     };
     renderModals({ keepScroll: true });
     const input = $('#rematch-input');
@@ -2764,31 +3026,104 @@
       state.previewBlobUrl = null;
     }
   }
+  function previewActiveVtt(p) {
+    if (!p || p.subMode === 'off') return '';
+    if (p.subMode === 'embedded') {
+      return (p.selectedEmbeddedIndex !== null && p.selectedEmbeddedIndex !== undefined)
+        ? String((p.embeddedVttCache && p.embeddedVttCache[p.selectedEmbeddedIndex]) || '')
+        : '';
+    }
+    return String(p.vtt || '');
+  }
+  function previewVttHasCues(vtt) {
+    return Boolean(vtt && String(vtt).replace(/^WEBVTT[^\n]*\n?/, '').trim().length > 0);
+  }
+  function previewToolbarHtml(p) {
+    const hasExt = Boolean(p.hasExternalSub);
+    const embTracks = Array.isArray(p.embeddedTracks) ? p.embeddedTracks : [];
+    const hasEmb = embTracks.length > 0;
+    const isOff = p.subMode === 'off';
+    const embSelectHtml = (p.subMode === 'embedded' && hasEmb)
+      ? `<select id="preview-emb-select" class="select preview-emb-select" aria-label="${esc(tr('previewSubEmbedded'))}">
+          ${embTracks.map((t) => {
+            const lbl = `#${t.subIndex} ${subLangDisplay(t.langCode)}${t.title ? ` · ${t.title}` : ''}`;
+            return `<option value="${t.subIndex}" ${Number(p.selectedEmbeddedIndex) === Number(t.subIndex) ? 'selected' : ''}>${esc(lbl)}</option>`;
+          }).join('')}
+        </select>`
+      : '';
+    const maskTallBtn = (!isOff && p.displayStyle === 'mask')
+      ? `<button type="button" class="btn btn-tiny ${p.maskTall ? 'btn-accent' : 'btn-ghost'}" data-action="preview-mask-tall">${esc(p.maskTall ? tr('previewMaskTall') : tr('previewMaskNormal'))}</button>`
+      : '';
+    return `
+      <div class="preview-ctrl-group">
+        <span class="preview-ctrl-label">${esc(tr('previewSubModeLabel'))}</span>
+        <div class="seg-group" role="group" aria-label="${esc(tr('previewSubModeLabel'))}">
+          <button type="button" class="seg-btn ${p.subMode === 'off' ? 'active' : ''}" data-action="preview-sub-mode" data-mode="off">${esc(tr('previewSubOff'))}</button>
+          <button type="button" class="seg-btn ${p.subMode === 'external' ? 'active' : ''}" data-action="preview-sub-mode" data-mode="external" ${hasExt ? '' : 'disabled'} title="${esc(hasExt ? tr('previewSubExternal') : tr('previewNoExternalSub'))}">${esc(tr('previewSubExternal'))}</button>
+          <button type="button" class="seg-btn ${p.subMode === 'embedded' ? 'active' : ''}" data-action="preview-sub-mode" data-mode="embedded" ${hasEmb ? '' : 'disabled'} title="${esc(hasEmb ? tr('previewSubEmbedded') : tr('previewNoEmbeddedSub'))}">${esc(tr('previewSubEmbedded'))}</button>
+        </div>
+        ${embSelectHtml}
+      </div>
+      <div class="preview-ctrl-group">
+        <span class="preview-ctrl-label">${esc(tr('previewStyleLabel'))}</span>
+        <div class="seg-group" role="group" aria-label="${esc(tr('previewStyleLabel'))}">
+          <button type="button" class="seg-btn ${!isOff && p.displayStyle === 'mask' ? 'active' : ''}" data-action="preview-style" data-style="mask" ${isOff ? 'disabled' : ''}>${esc(tr('previewStyleMask'))}</button>
+          <button type="button" class="seg-btn ${!isOff && p.displayStyle === 'top' ? 'active' : ''}" data-action="preview-style" data-style="top" ${isOff ? 'disabled' : ''}>${esc(tr('previewStyleTop'))}</button>
+          <button type="button" class="seg-btn ${!isOff && p.displayStyle === 'normal' ? 'active' : ''}" data-action="preview-style" data-style="normal" ${isOff ? 'disabled' : ''}>${esc(tr('previewStyleNormal'))}</button>
+        </div>
+        ${maskTallBtn}
+      </div>`;
+  }
+  function previewNoteHtml(p) {
+    if (p.loadingEmbedded) return esc(tr('previewEmbeddedLoading'));
+    if (p.subMode === 'off') return esc(tr('previewSubOffNotice'));
+    if (p.displayStyle === 'top') return esc(tr('previewTopAvoidNotice'));
+    const maskExtra = p.displayStyle === 'mask' ? ` <b>${esc(tr('previewOpaqueMaskNote'))}</b>` : '';
+    if (p.subMode === 'embedded') {
+      return `${esc(tr('previewEmbeddedNote'))}${maskExtra}`;
+    }
+    return `<b>${esc(tr('previewZeroLeakPrefix'))}</b>${esc(tr('previewZeroLeakNote'))}${maskExtra} ${esc(tr('previewRealtimeNote'))}`;
+  }
   function previewHtml() {
     const p = state.preview;
-    const m = state.detailMovie && state.detailMovie.id === p.movieId ? state.detailMovie : null;
+    const m = (state.detailMovie && state.detailMovie.id === p.movieId ? state.detailMovie : null)
+      || state.movies.find((x) => x.id === p.movieId) || null;
     const title = (m && movieTitle(m)) || p.title || tr('previewTitle');
-    const hasSub = Boolean(p.vtt && p.vtt.replace(/^WEBVTT\s*/, '').trim());
-    const opaqueMaskOn = Boolean((m && m.sub && m.sub.isOpaqueMask) || (state.config && state.config.opaqueMaskMode));
+    const activeVtt = previewActiveVtt(p);
+    const hasSub = previewVttHasCues(activeVtt);
+    const hideNative = p.subMode !== 'off' && (p.displayStyle === 'mask' || p.displayStyle === 'top');
+    const videoCls = hideNative ? 'preview-opaque-mask preview-hide-native-cue' : '';
+    const bandCls = [
+      'preview-mask-band',
+      'hidden',
+      p.displayStyle === 'top' ? 'top-avoid' : '',
+      p.displayStyle === 'mask' && p.maskTall ? 'tall' : '',
+    ].filter(Boolean).join(' ');
+    const headDesc = p.subMode === 'off'
+      ? tr('previewSubOffNotice')
+      : (p.loadingEmbedded ? tr('previewEmbeddedLoading') : (p.ready ? (hasSub ? tr('previewDescSub') : tr('previewDescNoSub')) : tr('previewDescLoading')));
     return `<div class="modal-backdrop" data-modal="preview" style="z-index:150">
       <div class="modal modal-preview" role="dialog" aria-modal="true" aria-label="${esc(tr('previewTitle'))}">
         <div class="modal-scroll">
           <button class="modal-close" data-action="close-preview" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('previewCloseAria'))}">✕</button>
           <div class="preview-head">
             <h2>▷ ${esc(tr('previewTitle'))} · ${esc(title)}</h2>
-            <p>${esc(p.ready ? (hasSub ? tr('previewDescSub') : tr('previewDescNoSub')) : tr('previewDescLoading'))}</p>
+            <p id="preview-head-desc">${esc(headDesc)}</p>
+          </div>
+          <div class="preview-toolbar" id="preview-toolbar">
+            ${previewToolbarHtml(p)}
           </div>
           <div class="preview-stage">
-            <video id="preview-video" class="${opaqueMaskOn ? 'preview-opaque-mask' : ''}" controls playsinline preload="metadata" src="cinevault://asset/video/${encodeURIComponent(p.movieId)}"></video>
-            <div id="preview-mask-band" class="preview-mask-band hidden" aria-hidden="true"></div>
+            <video id="preview-video" class="${videoCls}" controls playsinline preload="metadata" src="cinevault://asset/video/${encodeURIComponent(p.movieId)}"></video>
+            <div id="preview-mask-band" class="${bandCls}" aria-hidden="true"></div>
             <div id="preview-error" class="preview-error hidden">
               <div style="font-size:24px">🎞</div>
               <div><b>${esc(tr('previewErrTitle'))}</b></div>
               <div>${esc(tr('previewErrDesc'))}</div>
             </div>
           </div>
-          <div class="preview-note">
-            <b>${esc(tr('previewZeroLeakPrefix'))}</b>${esc(tr('previewZeroLeakNote'))}${opaqueMaskOn ? ` <b>${esc(tr('previewOpaqueMaskNote'))}</b>` : ''} ${esc(tr('previewRealtimeNote'))}
+          <div class="preview-note" id="preview-note">
+            ${previewNoteHtml(p)}
           </div>
         </div>
       </div>
@@ -2801,14 +3136,18 @@
     if (!video) return;
     const errBox = $('#preview-error');
     const maskBand = $('#preview-mask-band');
-    const opaqueMaskOn = video.classList.contains('preview-opaque-mask');
     let videoHasError = false;
-    if (p.error) { if (errBox) { errBox.classList.remove('hidden'); errBox.innerHTML = `<div>${esc(tr('previewErrRead', { err: p.error }))}</div>`; } }
-    const vttOk = Boolean(p.vtt && p.vtt.replace(/^WEBVTT\s*/, '').trim().length > 0);
     let cvTrackEl = null;
+    if (p.error) { if (errBox) { errBox.classList.remove('hidden'); errBox.innerHTML = `<div>${esc(tr('previewErrRead', { err: p.error }))}</div>`; } }
+
     const syncMaskBand = () => {
       if (!maskBand) return;
-      if (!opaqueMaskOn || !p.ready || !vttOk || p.error || videoHasError || video.error) {
+      const cur = state.preview;
+      const useBand = Boolean(cur && cur.subMode !== 'off' && (cur.displayStyle === 'mask' || cur.displayStyle === 'top'));
+      const vttOk = previewVttHasCues(previewActiveVtt(cur));
+      maskBand.classList.toggle('top-avoid', Boolean(cur && cur.displayStyle === 'top'));
+      maskBand.classList.toggle('tall', Boolean(cur && cur.displayStyle === 'mask' && cur.maskTall));
+      if (!useBand || !cur.ready || !vttOk || cur.error || videoHasError || video.error) {
         maskBand.classList.add('hidden');
         maskBand.textContent = '';
         return;
@@ -2839,18 +3178,76 @@
         maskBand.classList.remove('hidden');
       }
     };
+
     const enforceSingleTrack = () => {
       try {
+        const cur = state.preview;
         const tracks = video.textTracks;
         if (!tracks) return;
+        const subOff = !cur || cur.subMode === 'off';
+        const vttOk = !subOff && previewVttHasCues(previewActiveVtt(cur));
         for (let i = 0; i < tracks.length; i += 1) {
           const tt = tracks[i];
           if (!tt) continue;
-          const isOurs = Boolean(cvTrackEl && tt === cvTrackEl.track) || tt.label === 'CineVault Target';
-          tt.mode = (vttOk && isOurs) ? 'showing' : 'disabled';
+          if (subOff) {
+            tt.mode = 'disabled';
+          } else {
+            const isOurs = Boolean(cvTrackEl && tt === cvTrackEl.track) || tt.label === 'CineVault Target';
+            tt.mode = (vttOk && isOurs) ? 'showing' : 'disabled';
+          }
         }
       } catch (_) { /* ignore */ }
     };
+
+    const attachCurrentTrack = () => {
+      const cur = state.preview;
+      if (cvTrackEl && cvTrackEl.parentNode) {
+        try { cvTrackEl.parentNode.removeChild(cvTrackEl); } catch (_) { /* ignore */ }
+      }
+      cvTrackEl = null;
+      cleanupPreviewBlob();
+      const hideNative = Boolean(cur && cur.subMode !== 'off' && (cur.displayStyle === 'mask' || cur.displayStyle === 'top'));
+      video.classList.toggle('preview-opaque-mask', hideNative);
+      video.classList.toggle('preview-hide-native-cue', hideNative);
+      const toolbar = $('#preview-toolbar');
+      if (toolbar && cur) toolbar.innerHTML = previewToolbarHtml(cur);
+      const noteEl = $('#preview-note');
+      if (noteEl && cur) noteEl.innerHTML = previewNoteHtml(cur);
+      const activeVtt = previewActiveVtt(cur);
+      const vttOk = Boolean(cur && cur.subMode !== 'off' && cur.ready && previewVttHasCues(activeVtt));
+      const headDesc = $('#preview-head-desc');
+      if (headDesc && cur) {
+        headDesc.textContent = cur.subMode === 'off'
+          ? tr('previewSubOffNotice')
+          : (cur.loadingEmbedded ? tr('previewEmbeddedLoading') : (cur.ready ? (vttOk ? tr('previewDescSub') : tr('previewDescNoSub')) : tr('previewDescLoading')));
+      }
+      if (vttOk) {
+        try {
+          const blob = new Blob([activeVtt], { type: 'text/vtt' });
+          state.previewBlobUrl = URL.createObjectURL(blob);
+          const track = document.createElement('track');
+          track.kind = 'subtitles';
+          track.label = 'CineVault Target';
+          track.srclang = (targetSubLang() || 'zh-CN').split('-')[0];
+          track.default = true;
+          track.src = state.previewBlobUrl;
+          video.appendChild(track);
+          cvTrackEl = track;
+          track.addEventListener('load', () => { enforceSingleTrack(); syncMaskBand(); });
+          track.addEventListener('cuechange', syncMaskBand);
+          if (track.track && typeof track.track.addEventListener === 'function') {
+            track.track.addEventListener('cuechange', syncMaskBand);
+          }
+        } catch (err) {
+          console.error('[CineVault] failed to attach subtitle track', err);
+        }
+      }
+      enforceSingleTrack();
+      syncMaskBand();
+    };
+
+    state._previewRefresh = attachCurrentTrack;
+
     video.addEventListener('error', () => {
       videoHasError = true;
       if (errBox) errBox.classList.remove('hidden');
@@ -2862,28 +3259,6 @@
       enforceSingleTrack();
       syncMaskBand();
     });
-    if (p.ready && vttOk) {
-      cleanupPreviewBlob();
-      try {
-        const blob = new Blob([p.vtt], { type: 'text/vtt' });
-        state.previewBlobUrl = URL.createObjectURL(blob);
-        const track = document.createElement('track');
-        track.kind = 'subtitles';
-        track.label = 'CineVault Target';
-        track.srclang = (targetSubLang() || 'zh-CN').split('-')[0];
-        track.default = true;
-        track.src = state.previewBlobUrl;
-        video.appendChild(track);
-        cvTrackEl = track;
-        track.addEventListener('load', () => { enforceSingleTrack(); syncMaskBand(); });
-        track.addEventListener('cuechange', syncMaskBand);
-        if (track.track && typeof track.track.addEventListener === 'function') {
-          track.track.addEventListener('cuechange', syncMaskBand);
-        }
-      } catch (err) {
-        console.error('[CineVault] failed to attach subtitle track', err);
-      }
-    }
     video.addEventListener('loadedmetadata', () => { enforceSingleTrack(); syncMaskBand(); });
     video.addEventListener('canplay', () => { enforceSingleTrack(); syncMaskBand(); });
     video.addEventListener('seeked', syncMaskBand);
@@ -2893,31 +3268,93 @@
       video.textTracks.addEventListener('addtrack', () => { enforceSingleTrack(); syncMaskBand(); });
       video.textTracks.addEventListener('change', syncMaskBand);
     }
-    enforceSingleTrack();
-    syncMaskBand();
+    attachCurrentTrack();
     try { const pr = video.play(); if (pr && typeof pr.catch === 'function') pr.catch(() => {}); } catch (_) { /* ignore */ }
   }
-  async function openPreview(movieId) {
-    const m = state.detailMovie;
-    if (!m || m.id !== movieId) return;
-    cleanupPreviewBlob();
-    state.preview = { movieId, title: movieTitle(m), vtt: '', ready: false, error: '' };
-    renderModals({ keepScroll: true });
+
+  async function loadPreviewEmbeddedTrack(subIndex) {
+    const p = state.preview;
+    if (!p) return;
+    const idx = Number(subIndex);
+    if (!Number.isFinite(idx)) return;
+    p.selectedEmbeddedIndex = idx;
+    if (p.embeddedVttCache && p.embeddedVttCache[idx]) {
+      p.loadingEmbedded = false;
+      if (typeof state._previewRefresh === 'function') state._previewRefresh();
+      return;
+    }
+    p.loadingEmbedded = true;
+    if (typeof state._previewRefresh === 'function') state._previewRefresh();
     try {
-      const vtt = await invoke('subtitle:vtt', movieId);
-      if (!state.preview || state.preview.movieId !== movieId) return;
-      state.preview.vtt = typeof vtt === 'string' ? vtt : '';
+      const res = await invoke('subtitle:embeddedVtt', p.movieId, idx);
+      if (!state.preview || state.preview.movieId !== p.movieId) return;
+      const vtt = typeof res === 'string' ? res : (res && typeof res.vtt === 'string' ? res.vtt : '');
+      state.preview.embeddedVttCache[idx] = vtt;
+      state.preview.loadingEmbedded = false;
       state.preview.ready = true;
-      renderModals({ keepScroll: true });
+      if (typeof state._previewRefresh === 'function') state._previewRefresh();
+      const trk = (state.preview.embeddedTracks || []).find((t) => Number(t.subIndex) === idx);
+      const name = trk ? `#${trk.subIndex} ${subLangDisplay(trk.langCode)}` : `#${idx}`;
+      showToast(tr('previewEmbeddedLoaded', { name }), 'success', 2800);
     } catch (err) {
-      if (!state.preview || state.preview.movieId !== movieId) return;
-      state.preview.ready = true; state.preview.error = (err && err.message) || tr('previewReadSubFail');
-      renderModals({ keepScroll: true });
+      if (!state.preview || state.preview.movieId !== p.movieId) return;
+      state.preview.loadingEmbedded = false;
+      if (typeof state._previewRefresh === 'function') state._previewRefresh();
+      showToast(tr('previewEmbeddedFailed', { err: (err && err.message) || tr('unknownErr') }), 'error', 5200);
+    }
+  }
+
+  async function openPreview(movieId) {
+    const m = (state.detailMovie && state.detailMovie.id === movieId ? state.detailMovie : null)
+      || state.movies.find((x) => x.id === movieId) || null;
+    if (!m) return;
+    cleanupPreviewBlob();
+    const embeddedTracks = (Array.isArray(m.subtitleStreams) ? m.subtitleStreams : []).filter((s) => s && !s.isBitmap);
+    const matchingEmb = matchingEmbeddedTracksOf(m).filter((s) => s && !s.isBitmap);
+    const defaultEmb = matchingEmb[0] || embeddedTracks[0] || null;
+    const hasExternalSub = Boolean(m.sub && m.sub.activePath);
+    const externalSubBad = Boolean(m.sub && (m.sub.status === 'mismatch' || m.sub.langMatchesTarget === false));
+    const opaqueMaskOn = Boolean((m.sub && m.sub.isOpaqueMask) || (state.config && state.config.opaqueMaskMode));
+    const initialMode = (hasExternalSub && !(externalSubBad && defaultEmb))
+      ? 'external'
+      : (defaultEmb ? 'embedded' : (hasExternalSub ? 'external' : 'off'));
+    state.preview = {
+      movieId,
+      title: movieTitle(m),
+      vtt: '',
+      embeddedVttCache: {},
+      embeddedTracks,
+      selectedEmbeddedIndex: defaultEmb ? defaultEmb.subIndex : null,
+      hasExternalSub,
+      subMode: initialMode,
+      displayStyle: opaqueMaskOn ? 'mask' : 'normal',
+      maskTall: false,
+      loadingEmbedded: initialMode === 'embedded',
+      ready: initialMode === 'off',
+      error: '',
+    };
+    state._previewRefresh = null;
+    renderModals({ keepScroll: true });
+    if (initialMode === 'external') {
+      try {
+        const vtt = await invoke('subtitle:vtt', movieId);
+        if (!state.preview || state.preview.movieId !== movieId) return;
+        state.preview.vtt = typeof vtt === 'string' ? vtt : '';
+        state.preview.ready = true;
+        if (typeof state._previewRefresh === 'function') state._previewRefresh();
+      } catch (err) {
+        if (!state.preview || state.preview.movieId !== movieId) return;
+        state.preview.ready = true; state.preview.error = (err && err.message) || tr('previewReadSubFail');
+        if (typeof state._previewRefresh === 'function') state._previewRefresh();
+      }
+    } else if (initialMode === 'embedded' && defaultEmb) {
+      await loadPreviewEmbeddedTrack(defaultEmb.subIndex);
     }
   }
   function closePreview() {
     cleanupPreviewBlob();
     state.preview = null;
+    state._previewRefresh = null;
     renderModals({ keepScroll: true });
   }
 
@@ -2935,6 +3372,7 @@
 
   const modalActions = {
     'close-detail': () => closeDetail(),
+    'close-series': () => closeSeriesModal(),
     'close-rematch': () => closeRematch(),
     'close-preview': () => closePreview(),
     'toggle-intro': () => { state.detailExpanded = !state.detailExpanded; renderModals({ keepScroll: true }); },
@@ -2948,14 +3386,120 @@
     'play-external': async (btn) => {
       if (!state.detailMovie) return;
       await withBtnBusy(btn, async () => {
-        const res = await invoke('play:external', state.detailMovie.id);
-        if (res.subtitleApplied) showToast(tr('toastPlayApplied', { player: res.playerLabel }), 'success', 4200);
-        else if (res.subtitlePath) showToast(tr('toastPlayFallback', { player: res.playerLabel }), 'warn', 6200);
-        else showToast(tr('toastPlayNoSub', { player: res.playerLabel }), 'info', 3600);
-        scheduleRefresh(400);
+        try {
+          const res = await invoke('play:external', state.detailMovie.id);
+          if (res.subtitleApplied) showToast(tr('toastPlayApplied', { player: res.playerLabel }), 'success', 4200);
+          else if (res.subtitlePath) showToast(tr('toastPlayFallback', { player: res.playerLabel }), 'warn', 6200);
+          else showToast(tr('toastPlayNoSub', { player: res.playerLabel }), 'info', 3600);
+          scheduleRefresh(400);
+        } catch (err) {
+          showToast(tr('playExternalFailedGuide', { err: (err && err.message) || tr('unknownErr') }), 'error', 7000);
+        }
       });
     },
     'open-preview': async () => { if (state.detailMovie) await openPreview(state.detailMovie.id); },
+    'series-rematch': async (btn) => {
+      const key = (btn && btn.dataset.seriesKey) || state.seriesKey;
+      const eps = seriesEpisodesAll(key);
+      if (!eps.length) return;
+      const rep = eps.find((ep) => ep.meta && ep.meta.posterFile)
+        || eps.find((ep) => isScraped(ep))
+        || eps[0];
+      if (rep) openRematch(rep.id, { fromSeriesKey: key });
+    },
+    'series-scrape-all': async (btn) => {
+      const key = (btn && btn.dataset.seriesKey) || state.seriesKey;
+      const eps = seriesEpisodesAll(key);
+      if (!eps.length) return;
+      if (pipelineBusy()) return;
+      await withBtnBusy(btn, async () => {
+        showToast(tr('seriesToastScrapeStart', { title: seriesTitleOf(eps), n: eps.length }), 'info', 3600);
+        const st = await invoke('scrape:start', { ids: eps.map((e) => e.id), force: true });
+        applyJob('scrape', st);
+      });
+    },
+    'series-align-all': async (btn) => {
+      const key = (btn && btn.dataset.seriesKey) || state.seriesKey;
+      const eps = seriesEpisodesAll(key);
+      if (!eps.length) return;
+      if (pipelineBusy()) return;
+      await withBtnBusy(btn, async () => {
+        showToast(tr('seriesToastAlignStart', { title: seriesTitleOf(eps), n: eps.length }), 'info', 3600);
+        const st = await invoke('align:startAll', { ids: eps.map((e) => e.id), force: true, mode: currentAlignMode() });
+        applyJob('align', st);
+      });
+    },
+    'series-ep-play': async (btn) => {
+      const id = btn && btn.dataset.id; if (!id) return;
+      await withBtnBusy(btn, async () => {
+        try {
+          const res = await invoke('play:external', id);
+          if (res.subtitleApplied) showToast(tr('toastPlayApplied', { player: res.playerLabel }), 'success', 4200);
+          else if (res.subtitlePath) showToast(tr('toastPlayFallback', { player: res.playerLabel }), 'warn', 6200);
+          else showToast(tr('toastPlayNoSub', { player: res.playerLabel }), 'info', 3600);
+          scheduleRefresh(400);
+        } catch (err) {
+          showToast(tr('playExternalFailedGuide', { err: (err && err.message) || tr('unknownErr') }), 'error', 7000);
+        }
+      });
+    },
+    'series-ep-preview': async (btn) => {
+      const id = btn && btn.dataset.id; if (!id) return;
+      await openPreview(id);
+    },
+    'series-ep-detail': async (btn) => {
+      const id = btn && btn.dataset.id; if (!id) return;
+      await openDetail(id, { returnToSeries: state.seriesKey });
+    },
+    'preview-sub-mode': async (btn) => {
+      const p = state.preview; if (!p) return;
+      const mode = btn.dataset.mode;
+      if (!mode || p.subMode === mode) return;
+      if (mode === 'external' && !p.hasExternalSub) return;
+      if (mode === 'embedded' && !(p.embeddedTracks && p.embeddedTracks.length)) return;
+      p.subMode = mode;
+      if (mode === 'off') {
+        p.loadingEmbedded = false;
+        if (typeof state._previewRefresh === 'function') state._previewRefresh();
+        return;
+      }
+      if (mode === 'external') {
+        p.loadingEmbedded = false;
+        if (!p.vtt) {
+          try {
+            const vtt = await invoke('subtitle:vtt', p.movieId);
+            if (!state.preview || state.preview.movieId !== p.movieId) return;
+            state.preview.vtt = typeof vtt === 'string' ? vtt : '';
+            state.preview.ready = true;
+          } catch (err) {
+            if (!state.preview || state.preview.movieId !== p.movieId) return;
+            state.preview.error = (err && err.message) || tr('previewReadSubFail');
+          }
+        } else {
+          p.ready = true;
+        }
+        if (typeof state._previewRefresh === 'function') state._previewRefresh();
+        return;
+      }
+      if (mode === 'embedded') {
+        const idx = p.selectedEmbeddedIndex !== null && p.selectedEmbeddedIndex !== undefined
+          ? p.selectedEmbeddedIndex
+          : (p.embeddedTracks[0] && p.embeddedTracks[0].subIndex);
+        if (idx !== null && idx !== undefined) await loadPreviewEmbeddedTrack(idx);
+      }
+    },
+    'preview-style': (btn) => {
+      const p = state.preview; if (!p || p.subMode === 'off') return;
+      const style = btn.dataset.style;
+      if (!style || p.displayStyle === style) return;
+      p.displayStyle = style;
+      if (typeof state._previewRefresh === 'function') state._previewRefresh();
+    },
+    'preview-mask-tall': () => {
+      const p = state.preview; if (!p || p.subMode === 'off' || p.displayStyle !== 'mask') return;
+      p.maskTall = !p.maskTall;
+      if (typeof state._previewRefresh === 'function') state._previewRefresh();
+    },
     'rematch-open': async () => { if (state.detailMovie) openRematch(state.detailMovie.id); },
     'rematch-retry': async (btn) => {
       if (!state.rematch) return;
@@ -2965,14 +3509,24 @@
       doRematchSearch();
     },
     'rematch-apply': async (btn) => {
-      const rm = state.rematch; const m = state.detailMovie;
-      if (!rm || !m) return;
+      const rm = state.rematch;
+      if (!rm) return;
       const candidate = rm.results[Number(btn.dataset.index)];
       if (!candidate) return;
+      const fromSeriesKey = rm.fromSeriesKey;
       await withBtnBusy(btn, async () => {
         const updated = await invoke('rematch:apply', rm.movieId, candidate);
         closeRematchSilent();
-        setDetailMovie(updated);
+        if (state.detailMovie && state.detailMovie.id === updated.id) {
+          setDetailMovie(updated);
+        } else {
+          const idx = state.movies.findIndex((x) => x.id === updated.id);
+          if (idx >= 0) state.movies[idx] = updated;
+        }
+        if (fromSeriesKey || (updated && updated.parsed && updated.parsed.isSeries)) {
+          await refreshLibrary();
+          renderModals({ keepScroll: true });
+        }
         showToast(tr('toastRematchApplied', { title: updated.meta.title, year: updated.meta.year || tr('cardYearUnknown') }), 'success', 4200);
       });
     },
@@ -3214,15 +3768,38 @@
     const verBtn = $('#version-label');
     if (verBtn) verBtn.addEventListener('click', () => { openWhatsNew({ fromStartup: false }); });
 
-    // Library action buttons (sidebar + topbar)
-    $('#btn-scan').addEventListener('click', (e) => onScanButton(e.currentTarget));
-    $('#btn-top-scan').addEventListener('click', (e) => onScanButton(e.currentTarget));
-    $('#btn-scrape').addEventListener('click', (e) => onScrapeButton(e.currentTarget));
-    $('#btn-top-scrape').addEventListener('click', (e) => onScrapeButton(e.currentTarget));
-    $('#btn-align-all').addEventListener('click', (e) => onAlignButton(e.currentTarget));
-    $('#btn-top-align').addEventListener('click', (e) => onAlignButton(e.currentTarget));
-    const pipeSide = $('#btn-pipeline'); if (pipeSide) pipeSide.addEventListener('click', (e) => onPipelineButton(e.currentTarget));
-    const pipeTop = $('#btn-top-pipeline'); if (pipeTop) pipeTop.addEventListener('click', (e) => onPipelineButton(e.currentTarget));
+    // Library action buttons (deduplicated: sidebar CTA + topbar actions + More menu)
+    const bindBtn = (sel, fn) => { const el = $(sel); if (el) el.addEventListener('click', (e) => fn(e.currentTarget)); };
+    bindBtn('#btn-scan', onScanButton);
+    bindBtn('#btn-top-scan', onScanButton);
+    bindBtn('#btn-scrape', onScrapeButton);
+    bindBtn('#btn-top-scrape', onScrapeButton);
+    bindBtn('#btn-align-all', onAlignButton);
+    bindBtn('#btn-top-align', onAlignButton);
+    bindBtn('#btn-pipeline', onPipelineButton);
+    bindBtn('#btn-top-pipeline', onPipelineButton);
+
+    const setTopMoreOpen = (open) => {
+      state.topMoreOpen = Boolean(open);
+      const menu = $('#top-more-menu');
+      const btn = $('#btn-top-more');
+      if (menu) menu.classList.toggle('hidden', !state.topMoreOpen);
+      if (btn) btn.setAttribute('aria-expanded', state.topMoreOpen ? 'true' : 'false');
+    };
+    const topMoreBtn = $('#btn-top-more');
+    if (topMoreBtn) {
+      topMoreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setTopMoreOpen(!state.topMoreOpen);
+      });
+    }
+    document.addEventListener('click', (e) => {
+      if (!state.topMoreOpen) return;
+      const wrap = $('#top-more-wrap');
+      if (wrap && wrap.contains(e.target)) return;
+      setTopMoreOpen(false);
+    });
+
     const modeSel = $('#pipeline-mode-select');
     if (modeSel) modeSel.addEventListener('change', async () => {
       const mode = modeSel.value;
@@ -3235,9 +3812,11 @@
         showToast((err && err.message) || tr('toastModeFail'), 'error', 5200);
         renderSidebar();
       }
+      setTopMoreOpen(false);
     });
     const clearSide = $('#btn-clear-library'); if (clearSide) clearSide.addEventListener('click', () => openClearConfirm());
-    const clearTop = $('#btn-top-clear'); if (clearTop) clearTop.addEventListener('click', () => openClearConfirm());
+    const clearTop = $('#btn-top-clear');
+    if (clearTop) clearTop.addEventListener('click', () => { setTopMoreOpen(false); openClearConfirm(); });
     const aiSearchBtn = $('#btn-ai-search');
     if (aiSearchBtn) aiSearchBtn.addEventListener('click', () => { if (state.aiSemantic) clearAiSemantic({ clearInput: true }); else runAiSemanticSearch(); });
 
@@ -3282,14 +3861,15 @@
     // Filters
     $('#status-tabs').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-status]'); if (!btn) return;
-      state.statusFilter = btn.dataset.status; renderStats(); renderTabs(); renderGrid();
+      state.statusFilter = btn.dataset.status; renderTabs(); renderGrid();
     });
-    $('#stat-row').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-status]'); if (!btn) return;
-      state.statusFilter = state.statusFilter === btn.dataset.status && btn.dataset.status !== 'all' ? 'all' : btn.dataset.status;
-      renderStats(); renderTabs(); renderGrid();
-      const grid = $('#poster-grid'); if (grid) grid.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    });
+    const toggleFiltersBtn = $('#btn-toggle-filters');
+    if (toggleFiltersBtn) {
+      toggleFiltersBtn.addEventListener('click', () => {
+        state.filterDrawerOpen = !state.filterDrawerOpen;
+        updateFilterBadge();
+      });
+    }
     $('#active-filters').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-clear-filter]'); if (!btn) return;
       const key = btn.dataset.clearFilter;
@@ -3299,7 +3879,7 @@
       else if (key === 'year') state.year = '';
       else if (key === 'folder') state.folder = '';
       else if (key === 'query') { state.query = ''; search.value = ''; clearBtn.classList.add('hidden'); }
-      renderStats(); renderTabs(); renderFilterOptions(); renderGrid();
+      renderTabs(); renderFilterOptions(); renderGrid();
     });
     const sublangSel = $('#filter-sublang');
     if (sublangSel) sublangSel.addEventListener('change', (e) => { state.sublangFilter = e.target.value; renderGrid(); });
@@ -3308,18 +3888,21 @@
     $('#filter-folder').addEventListener('change', (e) => { state.folder = e.target.value; renderGrid(); });
     $('#sort-by').addEventListener('change', (e) => { state.sort = e.target.value; renderGrid(); });
 
-    // Poster grid: image load/error capture + open detail
+    // Poster grid: image load/error capture + open detail or series modal
     const grid = $('#poster-grid');
     grid.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'IMG') e.target.classList.add('loaded'); }, true);
     grid.addEventListener('error', (e) => { if (e.target && e.target.tagName === 'IMG') e.target.classList.add('broken'); }, true);
     grid.addEventListener('click', (e) => {
       const card = e.target.closest('.movie-card'); if (!card) return;
-      openDetail(card.dataset.id);
+      if (card.dataset.seriesKey) openSeriesModal(card.dataset.seriesKey);
+      else openDetail(card.dataset.id);
     });
     grid.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
       const card = e.target.closest('.movie-card'); if (!card) return;
-      e.preventDefault(); openDetail(card.dataset.id);
+      e.preventDefault();
+      if (card.dataset.seriesKey) openSeriesModal(card.dataset.seriesKey);
+      else openDetail(card.dataset.id);
     });
 
     // Empty-state actions
@@ -3333,7 +3916,7 @@
       else if (act === 'clear-filters') {
         state.statusFilter = 'all'; state.sublangFilter = ''; state.genre = ''; state.year = ''; state.folder = ''; state.query = '';
         search.value = ''; clearBtn.classList.add('hidden');
-        renderStats(); renderTabs(); renderFilterOptions(); renderGrid();
+        renderTabs(); renderFilterOptions(); renderGrid();
       }
     });
 
@@ -3359,7 +3942,32 @@
       } else if (act === 'remove-folder') await removeFolderFlow(btn, btn.dataset.id);
       else if (act === 'open-ai') switchView('ai');
       else if (act === 'clear-library') openClearConfirm();
-      else if (act === 'save-tmdb') await saveKeyFlow(btn, 'tmdb', '#tmdb-key-input');
+      else if (act === 'pick-player') {
+        await withBtnBusy(btn, async () => {
+          const picked = await invoke('dialog:pickPlayer');
+          if (!picked) return;
+          const cfg = await invoke('config:update', { externalPlayerPath: picked });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast(tr('setPlayerSaved', { path: picked }), 'success', 4200);
+        });
+      } else if (act === 'save-player') {
+        await withBtnBusy(btn, async () => {
+          const input = $('#external-player-input');
+          const val = input ? input.value.trim() : '';
+          const cfg = await invoke('config:update', { externalPlayerPath: val });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast(val ? tr('setPlayerSaved', { path: val }) : tr('setPlayerResetDone'), 'success', 4200);
+        });
+      } else if (act === 'reset-player') {
+        await withBtnBusy(btn, async () => {
+          const cfg = await invoke('config:update', { externalPlayerPath: '' });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast(tr('setPlayerResetDone'), 'info', 3600);
+        });
+      } else if (act === 'save-tmdb') await saveKeyFlow(btn, 'tmdb', '#tmdb-key-input');
       else if (act === 'clear-tmdb') await clearKeyFlow(btn, 'tmdb');
       else if (act === 'save-assrt') await saveKeyFlow(btn, 'assrt', '#assrt-token-input');
       else if (act === 'clear-assrt') await clearKeyFlow(btn, 'assrt');
@@ -3639,6 +4247,7 @@
       if (e.target && e.target.id === 'tmdb-key-input') { const b = $('[data-settings-action="save-tmdb"]', $('#settings-root')); if (b) b.click(); }
       if (e.target && e.target.id === 'assrt-token-input') { const b = $('[data-settings-action="save-assrt"]', $('#settings-root')); if (b) b.click(); }
       if (e.target && e.target.id === 'updater-mirror-input') { const b = $('[data-settings-action="save-update-mirror"]', $('#settings-root')); if (b) b.click(); }
+      if (e.target && e.target.id === 'external-player-input') { const b = $('[data-settings-action="save-player"]', $('#settings-root')); if (b) b.click(); }
     });
 
     // Modal root: backdrop click, buttons, rematch input
@@ -3651,8 +4260,13 @@
       else if (which === 'rematch') closeRematch();
       else if (which === 'preview') closePreview();
       else if (which === 'detail') closeDetail();
+      else if (which === 'series') closeSeriesModal();
     });
     modalRoot.addEventListener('change', async (e) => {
+      if (e.target && e.target.id === 'preview-emb-select') {
+        await loadPreviewEmbeddedTrack(e.target.value);
+        return;
+      }
       if (e.target && e.target.id === 'ai-sub-translate-mode') {
         state.aiSubTranslateMode = e.target.value || 'target-only';
         return;
@@ -3699,11 +4313,13 @@
     // Global keys
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        if (state.topMoreOpen) { setTopMoreOpen(false); return; }
         if (state.whatsNew) { closeWhatsNew({ acknowledge: true }); return; }
         if (state.clearConfirm) { closeClearConfirm(); return; }
         if (state.rematch) { closeRematch(); return; }
         if (state.preview) { closePreview(); return; }
         if (state.detailId) { closeDetail(); return; }
+        if (state.seriesKey) { closeSeriesModal(); return; }
       }
       if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F') && !e.shiftKey) {
         if (state.view === 'library' && !state.preview && !state.rematch) {

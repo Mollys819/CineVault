@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { normalizeSubtitleLang, langLabel, iso639_2FromLang } = require('./subtitle-lang');
+const { normalizeSubtitleLang, detectLangFromText, langLabel, iso639_2FromLang } = require('./subtitle-lang');
 
-const SUB_PROBE_VERSION = 2;
+const SUB_PROBE_VERSION = 3;
 
 const TEXT_SUB_CODECS = new Set([
   'subrip', 'srt', 'ass', 'ssa', 'webvtt', 'vtt', 'mov_text', 'tx3g', 'text', 'utf8', 'smi', 'sami', 'microdvd', 'subviewer',
@@ -173,9 +173,58 @@ function parseFfmpegProbeOutput(out) {
   };
 }
 
+/**
+ * Quickly sample the first few minutes of an embedded text subtitle track via ffmpeg
+ * so untagged (`und`) or generic Chinese (`zh`) tracks can be reliably classified.
+ */
+function sampleEmbeddedSubtitleText(ffmpegPath, filePath, subIndex, { spawnImpl = spawn, timeoutMs = 8000, maxBytes = 65536 } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnImpl(ffmpegPath, [
+        '-hide_banner', '-nostdin', '-loglevel', 'error',
+        '-i', filePath,
+        '-t', '300',
+        '-vn', '-an', '-dn',
+        '-map', `0:s:${subIndex}`,
+        '-f', 'srt',
+        'pipe:1',
+      ], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    } catch (_) {
+      resolve('');
+      return;
+    }
+    let out = '';
+    let done = false;
+    const finish = (text) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch (_) { /* ignore */ }
+      finish(out);
+    }, timeoutMs);
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        if (done) return;
+        out += chunk.toString('utf8');
+        if (out.length >= maxBytes) {
+          out = out.slice(0, maxBytes);
+          try { child.kill('SIGKILL'); } catch (_) { /* ignore */ }
+          finish(out);
+        }
+      });
+    }
+    child.on('error', () => finish(''));
+    child.on('close', () => finish(out));
+  });
+}
+
 /** Probe duration, video/audio streams, and all embedded subtitle tracks using `ffmpeg -i`. */
-function probeMedia(ffmpegPath, filePath, { spawnImpl = spawn, timeoutMs = 30000 } = {}) {
-  return new Promise((resolve, reject) => {
+async function probeMedia(ffmpegPath, filePath, { spawnImpl = spawn, timeoutMs = 30000, sampleSubtitles = true, sampleTimeoutMs = 8000 } = {}) {
+  const probed = await new Promise((resolve, reject) => {
     let child;
     try {
       child = spawnImpl(ffmpegPath, ['-hide_banner', '-nostdin', '-i', filePath], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -200,6 +249,27 @@ function probeMedia(ffmpegPath, filePath, { spawnImpl = spawn, timeoutMs = 30000
       resolve(parseFfmpegProbeOutput(out));
     });
   });
+
+  if (sampleSubtitles && probed && Array.isArray(probed.subtitleStreams) && probed.subtitleStreams.length) {
+    for (const st of probed.subtitleStreams) {
+      if (!st || !st.isText || st.isBitmap) continue;
+      if (st.langCode !== 'und' && st.langCode !== 'zh') continue;
+      try {
+        const sample = await sampleEmbeddedSubtitleText(ffmpegPath, filePath, st.subIndex, { spawnImpl, timeoutMs: sampleTimeoutMs });
+        if (!sample || !sample.trim()) continue;
+        const detected = detectLangFromText(sample);
+        const detectedCode = typeof detected === 'string' ? detected : (detected && detected.langCode);
+        if (detectedCode && detectedCode !== 'und') {
+          st.langCode = detectedCode;
+          st.langLabel = langLabel(detectedCode);
+          st.langSampled = true;
+        }
+      } catch (_) {
+        // Sampling is best-effort; keep probed metadata on failure.
+      }
+    }
+  }
+  return probed;
 }
 
 function runFfmpegCommand(ffmpegPath, args, { spawnImpl = spawn, timeoutMs = 120000 } = {}) {
@@ -473,9 +543,65 @@ function parentDirs(p, env, home) {
   const dirs = [];
   if (env && env.ProgramFiles) dirs.push(env.ProgramFiles);
   if (env && env['ProgramFiles(x86)']) dirs.push(env['ProgramFiles(x86)']);
-  if (env && env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA, 'Programs'));
+  if (env && env.LOCALAPPDATA) {
+    dirs.push(path.join(env.LOCALAPPDATA, 'Programs'));
+    dirs.push(env.LOCALAPPDATA);
+  }
   if (env && env.ProgramW6432) dirs.push(env.ProgramW6432);
+  if (home) dirs.push(path.join(home, 'scoop', 'shims'));
   return [...new Set(dirs.filter(Boolean))];
+}
+
+function findInPath(binNames, { env = process.env, platform = process.platform, existsSync = fs.existsSync } = {}) {
+  const rawPath = (env && (env.PATH || env.Path || env.path)) || '';
+  if (!rawPath) return null;
+  const sep = platform === 'win32' ? ';' : ':';
+  const dirs = rawPath.split(sep).map((s) => s.trim()).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of binNames) {
+      const candidate = path.join(dir, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function buildCustomPlayerEntry(customPath, platform, existsSync = fs.existsSync) {
+  const raw = String(customPath || '').trim();
+  if (!raw || !existsSync(raw)) return null;
+  const baseName = path.basename(raw).toLowerCase();
+  const label = path.basename(raw).replace(/\.(app|exe)$/i, '') || '自定义播放器';
+  if (platform === 'darwin' && baseName.endsWith('.app')) {
+    const iinaCli = path.join(raw, 'Contents/MacOS/iina-cli');
+    if (baseName.includes('iina') && existsSync(iinaCli)) {
+      return { id: 'custom', label, kind: 'spawn', command: iinaCli, argsFn: (v, s) => (s ? [`--sub=${s}`, '--mpv-secondary-sid=no', v] : [v]), exists: true, supportsSubCli: true };
+    }
+    const vlcBin = path.join(raw, 'Contents/MacOS/VLC');
+    if (baseName.includes('vlc') && existsSync(vlcBin)) {
+      return { id: 'custom', label, kind: 'spawn', command: vlcBin, argsFn: (v, s) => (s ? [`--sub-file=${s}`, v] : [v]), exists: true, supportsSubCli: true };
+    }
+    const mpvBin = path.join(raw, 'Contents/MacOS/mpv');
+    if (baseName.includes('mpv') && existsSync(mpvBin)) {
+      return { id: 'custom', label, kind: 'spawn', command: mpvBin, argsFn: (v, s) => (s ? ['--sid=auto', '--secondary-sid=no', `--sub-file=${s}`, v] : [v]), exists: true, supportsSubCli: true };
+    }
+    return { id: 'custom', label, kind: 'spawn', command: '/usr/bin/open', argsFn: (v) => ['-a', raw, v], exists: true, supportsSubCli: false };
+  }
+  if (baseName.includes('iina-cli')) {
+    return { id: 'custom', label: 'IINA', kind: 'spawn', command: raw, argsFn: (v, s) => (s ? [`--sub=${s}`, '--mpv-secondary-sid=no', v] : [v]), exists: true, supportsSubCli: true };
+  }
+  if (baseName.includes('mpv')) {
+    return { id: 'custom', label: 'mpv', kind: 'spawn', command: raw, argsFn: (v, s) => (s ? ['--sid=auto', '--secondary-sid=no', `--sub-file=${s}`, v] : [v]), exists: true, supportsSubCli: true };
+  }
+  if (baseName.includes('vlc')) {
+    return { id: 'custom', label: 'VLC', kind: 'spawn', command: raw, argsFn: (v, s) => (s ? [`--sub-file=${s}`, v] : [v]), exists: true, supportsSubCli: true };
+  }
+  if (baseName.includes('potplayer')) {
+    return { id: 'custom', label: 'PotPlayer', kind: 'spawn', command: raw, argsFn: (v, s) => (s ? [v, `/sub=${s}`] : [v]), exists: true, supportsSubCli: true };
+  }
+  if (baseName.includes('mpc-hc') || baseName.includes('mpc-be')) {
+    return { id: 'custom', label, kind: 'spawn', command: raw, argsFn: (v, s) => (s ? [v, '/sub', s] : [v]), exists: true, supportsSubCli: true };
+  }
+  return { id: 'custom', label, kind: 'spawn', command: raw, argsFn: (v) => [v], exists: true, supportsSubCli: false };
 }
 
 /**
@@ -485,92 +611,274 @@ function parentDirs(p, env, home) {
  *  - mpv:  `--sid=auto --secondary-sid=no --sub-file=<s>`
  *  - VLC:  `--sub-file=<s>`
  *  - PotPlayer: `/sub=<s>`
+ *  - MPC-HC / MPC-BE: `/sub <s>`
  */
-function detectPlayers(platform, { env = process.env, home = os.homedir(), existsSync = fs.existsSync } = {}) {
+function detectPlayers(platform, { env = process.env, home = os.homedir(), existsSync = fs.existsSync, customPlayerPath = '' } = {}) {
   const out = [];
+  const seenIds = new Set();
   const add = (id, label, kind, command, argsFn, exists = true, supportsSubCli = true) => {
-    if (!command || !exists) return;
+    if (!command || !exists || seenIds.has(id)) return;
+    seenIds.add(id);
     out.push({ id, label, kind, command, argsFn, exists: true, supportsSubCli });
   };
+
+  if (customPlayerPath) {
+    const custom = buildCustomPlayerEntry(customPlayerPath, platform, existsSync);
+    if (custom) {
+      seenIds.add(custom.id);
+      out.push(custom);
+    }
+  }
+
   if (platform === 'darwin') {
-    for (const base of ['/Applications', path.join(home, 'Applications')]) {
+    const appBases = ['/Applications', path.join(home, 'Applications')];
+    for (const base of appBases) {
       const cli = path.join(base, 'IINA.app/Contents/MacOS/iina-cli');
       if (existsSync(cli)) {
         add('iina', 'IINA', 'spawn', cli, (v, s) => (s ? [`--sub=${s}`, '--mpv-secondary-sid=no', v] : [v]), true, true);
         break;
       }
     }
-    if (!out.some((p) => p.id === 'iina')) {
-      for (const base of ['/Applications', path.join(home, 'Applications')]) {
+    if (!seenIds.has('iina')) {
+      for (const base of appBases) {
         const app = path.join(base, 'IINA.app');
         if (existsSync(app)) {
-          // Without iina-cli, /usr/bin/open cannot reliably forward mpv/iina-cli subtitle flags; rely on same-dir .default external subtitle.
-          add('iina', 'IINA', 'spawn', '/usr/bin/open', (v) => ['-na', app, v], true, false);
+          // Without iina-cli, /usr/bin/open -a opens in existing/new IINA reliably without duplicate crashy instances.
+          add('iina', 'IINA', 'spawn', '/usr/bin/open', (v) => ['-a', app, v], true, false);
           break;
         }
       }
     }
-    for (const base of ['/Applications', path.join(home, 'Applications')]) {
+    for (const base of appBases) {
       const vlc = path.join(base, 'VLC.app/Contents/MacOS/VLC');
       if (existsSync(vlc)) { add('vlc', 'VLC', 'spawn', vlc, (v, s) => (s ? [`--sub-file=${s}`, v] : [v])); break; }
     }
-    for (const mpv of ['/opt/homebrew/bin/mpv', '/usr/local/bin/mpv', '/Applications/mpv.app/Contents/MacOS/mpv', path.join(home, 'Applications/mpv.app/Contents/MacOS/mpv')]) {
+    const mpvCandidates = [
+      '/opt/homebrew/bin/mpv',
+      '/usr/local/bin/mpv',
+      '/Applications/mpv.app/Contents/MacOS/mpv',
+      path.join(home, 'Applications/mpv.app/Contents/MacOS/mpv'),
+      findInPath(['mpv'], { env, platform, existsSync }),
+    ].filter(Boolean);
+    for (const mpv of mpvCandidates) {
       if (existsSync(mpv)) {
         add('mpv', 'mpv', 'spawn', mpv, (v, s) => (s ? ['--sid=auto', '--secondary-sid=no', `--sub-file=${s}`, v] : [v]));
         break;
       }
     }
-    add('default', '系统默认播放器', 'spawn', '/usr/bin/open', (v) => [v]);
+    const macAppFallbacks = [
+      ['infuse', 'Infuse', 'Infuse.app'],
+      ['movist-pro', 'Movist Pro', 'Movist Pro.app'],
+      ['movist', 'Movist', 'Movist.app'],
+      ['elmedia', 'Elmedia Player', 'Elmedia Video Player.app'],
+    ];
+    for (const [id, label, appName] of macAppFallbacks) {
+      for (const base of appBases) {
+        const app = path.join(base, appName);
+        if (existsSync(app)) {
+          add(id, label, 'spawn', '/usr/bin/open', (v) => ['-a', app, v], true, false);
+          break;
+        }
+      }
+    }
+    add('default', '系统默认播放器', 'spawn', '/usr/bin/open', (v) => [v], true, false);
+    for (const qt of ['/System/Applications/QuickTime Player.app', '/Applications/QuickTime Player.app']) {
+      if (existsSync(qt)) {
+        add('quicktime', 'QuickTime Player', 'spawn', '/usr/bin/open', (v) => ['-a', qt, v], true, false);
+        break;
+      }
+    }
   } else if (platform === 'win32') {
-    for (const pf of parentDirs(null, env, home)) {
-      for (const exe of ['PotPlayerMini64.exe', 'PotPlayerMini.exe']) {
+    const dirs = parentDirs(null, env, home);
+    for (const pf of dirs) {
+      for (const exe of ['PotPlayerMini64.exe', 'PotPlayerMini.exe', 'PotPlayer64.exe', 'PotPlayer.exe']) {
         const p = path.join(pf, 'DAUM', 'PotPlayer', exe);
         if (existsSync(p)) { add('potplayer', 'PotPlayer', 'spawn', p, (v, s) => (s ? [v, `/sub=${s}`] : [v])); break; }
       }
+      if (seenIds.has('potplayer')) break;
     }
-    for (const pf of parentDirs(null, env, home)) {
+    if (!seenIds.has('potplayer')) {
+      const p = findInPath(['PotPlayerMini64.exe', 'PotPlayerMini.exe', 'PotPlayer64.exe', 'PotPlayer.exe'], { env, platform, existsSync });
+      if (p) add('potplayer', 'PotPlayer', 'spawn', p, (v, s) => (s ? [v, `/sub=${s}`] : [v]));
+    }
+    for (const pf of dirs) {
       const p = path.join(pf, 'VideoLAN', 'VLC', 'vlc.exe');
       if (existsSync(p)) { add('vlc', 'VLC', 'spawn', p, (v, s) => (s ? [`--sub-file=${s}`, v] : [v])); break; }
     }
-    for (const pf of parentDirs(null, env, home)) {
+    if (!seenIds.has('vlc')) {
+      const p = findInPath(['vlc.exe'], { env, platform, existsSync });
+      if (p) add('vlc', 'VLC', 'spawn', p, (v, s) => (s ? [`--sub-file=${s}`, v] : [v]));
+    }
+    for (const pf of dirs) {
       const p = path.join(pf, 'mpv', 'mpv.exe');
       if (existsSync(p)) { add('mpv', 'mpv', 'spawn', p, (v, s) => (s ? ['--sid=auto', '--secondary-sid=no', `--sub-file=${s}`, v] : [v])); break; }
     }
-    add('default', '系统默认播放器', 'spawn', 'explorer.exe', (v) => [v]);
+    if (!seenIds.has('mpv')) {
+      const p = findInPath(['mpv.exe'], { env, platform, existsSync });
+      if (p) add('mpv', 'mpv', 'spawn', p, (v, s) => (s ? ['--sid=auto', '--secondary-sid=no', `--sub-file=${s}`, v] : [v]));
+    }
+    for (const pf of dirs) {
+      for (const rel of [
+        ['MPC-HC', 'mpc-hc64.exe'],
+        ['MPC-HC', 'mpc-hc.exe'],
+        ['K-Lite Codec Pack', 'MPC-HC64', 'mpc-hc64.exe'],
+      ]) {
+        const p = path.join(pf, ...rel);
+        if (existsSync(p)) { add('mpc-hc', 'MPC-HC', 'spawn', p, (v, s) => (s ? [v, '/sub', s] : [v])); break; }
+      }
+      if (seenIds.has('mpc-hc')) break;
+    }
+    for (const pf of dirs) {
+      for (const rel of [
+        ['MPC-BE x64', 'mpc-be64.exe'],
+        ['MPC-BE', 'mpc-be64.exe'],
+        ['MPC-BE', 'mpc-be.exe'],
+      ]) {
+        const p = path.join(pf, ...rel);
+        if (existsSync(p)) { add('mpc-be', 'MPC-BE', 'spawn', p, (v, s) => (s ? [v, '/sub', s] : [v])); break; }
+      }
+      if (seenIds.has('mpc-be')) break;
+    }
+    add('default', '系统默认播放器', 'spawn', 'explorer.exe', (v) => [v], true, false);
   } else {
-    for (const vlc of ['/usr/bin/vlc', '/snap/bin/vlc']) {
+    for (const vlc of ['/usr/bin/vlc', '/snap/bin/vlc', findInPath(['vlc'], { env, platform, existsSync })].filter(Boolean)) {
       if (existsSync(vlc)) { add('vlc', 'VLC', 'spawn', vlc, (v, s) => (s ? [`--sub-file=${s}`, v] : [v])); break; }
     }
-    for (const mpv of ['/usr/bin/mpv', '/usr/local/bin/mpv']) {
+    for (const mpv of ['/usr/bin/mpv', '/usr/local/bin/mpv', findInPath(['mpv'], { env, platform, existsSync })].filter(Boolean)) {
       if (existsSync(mpv)) { add('mpv', 'mpv', 'spawn', mpv, (v, s) => (s ? ['--sid=auto', '--secondary-sid=no', `--sub-file=${s}`, v] : [v])); break; }
     }
-    add('default', '系统默认播放器', 'spawn', '/usr/bin/xdg-open', (v) => [v]);
+    add('default', '系统默认播放器', 'spawn', '/usr/bin/xdg-open', (v) => [v], true, false);
   }
   return out;
 }
 
-/** Launch the best available external player with the active subtitle, falling back to the OS default. */
-function launchPlayer({ videoPath, subtitlePath = null, platform = process.platform, env = process.env, home = os.homedir(), spawnImpl = spawn, existsSync = fs.existsSync } = {}) {
+/**
+ * Spawn a single player candidate and verify it does not immediately emit an error or exit non-zero.
+ */
+function trySpawnCandidate(chosen, args, { spawnImpl = spawn, verifyMs = 300 } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnImpl(chosen.command, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    } catch (err) {
+      resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+      return;
+    }
+    if (!child || typeof child.once !== 'function') {
+      if (child && typeof child.unref === 'function') child.unref();
+      resolve({ ok: true });
+      return;
+    }
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (typeof child.removeListener === 'function') {
+        child.removeListener('error', onError);
+        child.removeListener('exit', onExit);
+      }
+      if (res.ok && typeof child.unref === 'function') child.unref();
+      resolve(res);
+    };
+    const onError = (err) => finish({ ok: false, error: err && err.message ? err.message : String(err) });
+    const onExit = (code, signal) => {
+      if (code === 0 || (chosen.command === 'explorer.exe' && code === 1)) {
+        finish({ ok: true });
+      } else {
+        finish({ ok: false, error: `进程退出 (code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''})` });
+      }
+    };
+    child.once('error', onError);
+    child.once('exit', onExit);
+    const timer = setTimeout(() => finish({ ok: true }), verifyMs);
+  });
+}
+
+/**
+ * Launch the best available external player with the active subtitle.
+ * Verifies process startup and falls back across detected players, ending with Electron `shell.openPath` when provided.
+ */
+async function launchPlayer({
+  videoPath,
+  subtitlePath = null,
+  customPlayerPath = '',
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+  spawnImpl = spawn,
+  existsSync = fs.existsSync,
+  openPathFallback = null,
+  verifyMs = 300,
+} = {}) {
   if (!videoPath || !existsSync(videoPath)) throw new Error('视频文件不存在或硬盘未连接');
+  const trimmedCustom = String(customPlayerPath || '').trim();
+  const customMissing = Boolean(trimmedCustom) && !existsSync(trimmedCustom);
   const sub = subtitlePath && existsSync(subtitlePath) ? subtitlePath : null;
-  const players = detectPlayers(platform, { env, home, existsSync });
-  const chosen = players[0];
-  if (!chosen) throw new Error('未找到可用的播放器');
-  const args = chosen.argsFn(videoPath, sub);
-  let child;
-  try {
-    child = spawnImpl(chosen.command, args, { detached: true, stdio: 'ignore', windowsHide: false });
-  } catch (err) {
-    throw new Error(`启动 ${chosen.label} 失败：${err.message}`);
+  const players = detectPlayers(platform, { env, home, existsSync, customPlayerPath: customMissing ? '' : trimmedCustom });
+  const errors = [];
+  if (customMissing) errors.push(`自定义播放器路径不存在：${trimmedCustom}`);
+
+  for (const chosen of players) {
+    if (chosen.id === 'default' && typeof openPathFallback === 'function') {
+      try {
+        const errMsg = await openPathFallback(videoPath);
+        if (!errMsg) {
+          return {
+            player: 'default',
+            playerLabel: chosen.label,
+            command: 'shell.openPath',
+            args: [videoPath],
+            subtitleApplied: false,
+            fallbackUsed: errors.length > 0,
+            warnings: errors.length ? errors : undefined,
+          };
+        }
+        errors.push(`系统默认打开失败：${errMsg}`);
+        continue;
+      } catch (err) {
+        errors.push(`系统默认打开失败：${err.message}`);
+        continue;
+      }
+    }
+    const args = chosen.argsFn(videoPath, sub);
+    const res = await trySpawnCandidate(chosen, args, { spawnImpl, verifyMs });
+    if (res.ok) {
+      return {
+        player: chosen.id,
+        playerLabel: chosen.label,
+        command: chosen.command,
+        args,
+        subtitleApplied: Boolean(sub) && chosen.id !== 'default' && chosen.supportsSubCli !== false,
+        fallbackUsed: errors.length > 0,
+        warnings: errors.length ? errors : undefined,
+      };
+    }
+    errors.push(`${chosen.label} 启动失败：${res.error}`);
   }
-  if (child && typeof child.unref === 'function') child.unref();
-  return {
-    player: chosen.id,
-    playerLabel: chosen.label,
-    command: chosen.command,
-    args,
-    subtitleApplied: Boolean(sub) && chosen.id !== 'default' && chosen.supportsSubCli !== false,
-  };
+
+  if (typeof openPathFallback === 'function') {
+    try {
+      const errMsg = await openPathFallback(videoPath);
+      if (!errMsg) {
+        return {
+          player: 'default',
+          playerLabel: '系统默认播放器',
+          command: 'shell.openPath',
+          args: [videoPath],
+          subtitleApplied: false,
+          fallbackUsed: true,
+          warnings: errors.length ? errors : undefined,
+        };
+      }
+      errors.push(`系统默认打开失败：${errMsg}`);
+    } catch (err) {
+      errors.push(`系统默认打开失败：${err.message}`);
+    }
+  }
+
+  const detail = errors.length ? errors.join('；') : '未找到可用的外部视频播放器';
+  throw new Error(`无法跳转外部播放器（${detail}）。请在「设置 → 外部播放器」中手动指定播放器路径。`);
 }
 
 module.exports = {
@@ -580,6 +888,7 @@ module.exports = {
   BLOCKED_REMUX_EXTS,
   findFfmpeg,
   parseFfmpegProbeOutput,
+  sampleEmbeddedSubtitleText,
   probeMedia,
   extractEmbeddedSubtitle,
   checkRemuxSafety,

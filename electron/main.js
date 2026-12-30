@@ -171,6 +171,25 @@ function registerIpc() {
     if (res.canceled || !res.filePaths.length) return null;
     return res.filePaths[0];
   });
+  handle('dialog:pickPlayer', async () => {
+    const isMac = process.platform === 'darwin';
+    const isWin = process.platform === 'win32';
+    const lang = resolveMenuLang(service && service.config ? service.config.uiLang : 'auto');
+    const L = PICK_PLAYER_LABELS[lang] || PICK_PLAYER_LABELS['zh-CN'];
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: L.title,
+      buttonLabel: L.buttonLabel,
+      defaultPath: isMac ? '/Applications' : undefined,
+      properties: ['openFile'],
+      filters: isMac
+        ? [{ name: L.macFilter, extensions: ['app'] }]
+        : isWin
+          ? [{ name: L.winFilter, extensions: ['exe'] }]
+          : [{ name: L.otherFilter, extensions: ['*'] }],
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return res.filePaths[0];
+  });
   handle('library:list', () => service.listMovies());
   handle('library:get', (id) => service.getMovie(id));
   handle('library:clear', (opts) => service.clearLibrary(opts || {}));
@@ -190,6 +209,7 @@ function registerIpc() {
   handle('subtitle:manualShift', (movieId, deltaSec) => service.subtitleManualShift(movieId, deltaSec));
   handle('subtitle:restore', (movieId) => service.subtitleRestore(movieId));
   handle('subtitle:vtt', (movieId) => service.getVtt(movieId));
+  handle('subtitle:embeddedVtt', (movieId, subIndex) => service.getEmbeddedVtt(movieId, subIndex));
   handle('subtitle:coverage', (movieId) => service.getSubtitleCoverage(movieId));
   handle('subtitle:disableWrongExternals', (movieId) => service.disableWrongLangExternalSubtitles(movieId));
   handle('subtitle:convertT2S', (movieId, opts) => service.convertSubtitleToSimplified(movieId, opts || {}));
@@ -225,7 +245,9 @@ function registerIpc() {
   handle('ai:translateMovie', (movieId) => service.aiTranslateMovie(movieId));
   handle('ai:guessMovie', (movieId) => service.aiGuessMovie(movieId));
   handle('ai:subtitleCheck', (movieId) => service.aiSubtitleCheck(movieId));
-  handle('play:external', (movieId) => service.launchExternalPlayer(movieId));
+  handle('play:external', (movieId) => service.launchExternalPlayer(movieId, {
+    openPathFallback: (targetPath) => shell.openPath(targetPath),
+  }));
   handle('jobs:getStatus', () => service.getJobsStatus());
   handle('updater:getState', () => updater.getState());
   handle('updater:check', (opts) => updater.checkForUpdates(opts || {}));
@@ -262,6 +284,12 @@ function resolveMenuLang(setting) {
   if (loc.startsWith('en')) return 'en';
   return 'zh-CN';
 }
+
+const PICK_PLAYER_LABELS = {
+  'zh-CN': { title: '选择外部视频播放器', buttonLabel: '选择此播放器', macFilter: '应用程序', winFilter: '可执行程序 (.exe)', otherFilter: '可执行文件' },
+  'zh-TW': { title: '選擇外部影片播放器', buttonLabel: '選擇此播放器', macFilter: '應用程式', winFilter: '執行檔 (.exe)', otherFilter: '執行檔' },
+  en: { title: 'Select External Video Player', buttonLabel: 'Select Player', macFilter: 'Applications', winFilter: 'Executable (.exe)', otherFilter: 'Executables' },
+};
 
 const MENU_LABELS = {
   'zh-CN': {
