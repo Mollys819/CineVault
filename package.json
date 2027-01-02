@@ -1,6 +1,6 @@
 {
   "name": "cinevault",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "影库管家 CineVault — 本地/外接硬盘电影海报墙、免代理字幕匹配与音轨自动对轴桌面应用",
   "main": "electron/main.js",
   "author": "CineVault",

@@ -2,7 +2,7 @@
 
 /**
  * OpenSubtitles REST API v1 client (https://api.opensubtitles.com/api/v1).
- *  - Requires Api-Key header + compliant User-Agent ("CineVault v1.3.0").
+ *  - Requires Api-Key header + compliant User-Agent ("CineVault v1.4.0").
  *  - Supports optional username/password login (POST /login) to obtain JWT for higher download quota.
  *  - Supports standard 64KB little-endian 64-bit OpenSubtitles moviehash calculation.
  *  - Downloads via POST /download -> temporary download link.
@@ -14,7 +14,7 @@ const { isZipBuffer, pickBestSubtitleFromZip } = require('./zip-safe');
 const { normalizeTargetLang, scoreLanguageForTarget } = require('./subtitle-lang');
 
 const DEFAULT_BASE = 'https://api.opensubtitles.com/api/v1';
-const DEFAULT_UA = 'CineVault v1.3.0';
+const DEFAULT_UA = 'CineVault v1.4.0';
 const HASH_CHUNK = 65536;
 const MASK_64 = (1n << 64n) - 1n;
 

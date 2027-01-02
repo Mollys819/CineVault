@@ -92,6 +92,43 @@
     }
     return key;
   }
+
+  // ---- external player helpers (chosen player shown in detail button / menus / settings)
+  function detectedPlayersList() {
+    const cfg = state.config || {};
+    return Array.isArray(cfg.detectedPlayers) ? cfg.detectedPlayers : [];
+  }
+  function normPlayerIdClient(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || s.length > 40) return '';
+    return /^[a-z0-9][a-z0-9_-]*$/.test(s) ? s : '';
+  }
+  function preferredPlayerId() {
+    return normPlayerIdClient(state.config && state.config.externalPlayerId);
+  }
+  function playerDisplayName(id) {
+    const pid = normPlayerIdClient(id);
+    if (!pid) return tr('playerMenuAuto');
+    if (pid === 'default') return tr('playerDefaultLabel');
+    if (pid === 'custom') return tr('setPlayerCustomLabel');
+    const hit = detectedPlayersList().find((p) => p && normPlayerIdClient(p.id) === pid);
+    return (hit && (hit.label || hit.name)) || pid;
+  }
+  function playerMenuEntries() {
+    const preferred = preferredPlayerId();
+    // 菜单只展示播放器名称；「自动」的说明与已探测播放器的启动命令都放 title 悬停提示，不显示灰色副标题/id
+    const list = [{ id: '', label: tr('playerMenuAuto'), title: tr('playerMenuAutoSub') }];
+    const seen = new Set(['']);
+    for (const p of detectedPlayersList()) {
+      const pid = normPlayerIdClient(p && p.id);
+      if (!pid || seen.has(pid)) continue;
+      seen.add(pid);
+      const label = pid === 'default' ? tr('playerDefaultLabel') : (pid === 'custom' ? tr('setPlayerCustomLabel') : (p.label || p.name || pid));
+      list.push({ id: pid, label, command: p.command || p.path || '' });
+    }
+    if (!seen.has('default')) list.push({ id: 'default', label: tr('playerDefaultLabel') });
+    return { preferred, list };
+  }
   function applyStaticI18n() {
     const lang = currentUiLang();
     document.documentElement.lang = lang;
@@ -114,6 +151,7 @@
     });
     const search = $('#search-input');
     if (search) search.placeholder = tr('searchPlaceholder');
+    renderViewToggle();
   }
   function targetSubLang() {
     return (state.config && state.config.subtitleLang) || 'zh-CN';
@@ -245,12 +283,19 @@
     sort: 'added',
     query: '',
     filterDrawerOpen: false,
-    topMoreOpen: false,
+    fabMenuOpen: false,
+    sidebarCollapsed: (() => { try { return window.localStorage.getItem('cv.sidebarCollapsed') === '1'; } catch (_) { return false; } })(),
+    dockMode: 'hidden', // 'hidden' | 'expanded' | 'badge'
+    dockBadgeFading: false,
     seriesKey: null,
     seriesReturnKey: null,
     detailId: null,
     detailMovie: null,
     detailExpanded: false,
+    detailInfoOpen: false,
+    playerMenuOpen: false,
+    playerMenuPos: null,
+    libraryViewMode: 'shelf',
     detailRenderId: null,
     detailRemuxSafety: null,
     aiSubTranslateMode: 'target-only',
@@ -266,6 +311,9 @@
     _refreshing: false,
     _refreshQueued: false,
     _doneTimers: {},
+    _dockCollapseTimer: null,
+    _dockFadeTimer: null,
+    _dockHideTimer: null,
   };
 
   // ------------------------------------------------------------------ toast
@@ -288,15 +336,26 @@
   }
 
   async function withBtnBusy(btn, fn) {
-    if (btn && btn.classList.contains('busy')) return undefined;
-    if (btn) { btn.classList.add('busy'); btn.disabled = true; btn.dataset.wasDisabled = '0'; }
+    if (btn && (btn.classList.contains('busy') || btn.dataset.busy === '1')) return undefined;
+    const isIconBtn = Boolean(btn && btn.classList.contains('icon-btn'));
+    if (btn) {
+      if (isIconBtn) { btn.dataset.busy = '1'; btn.classList.add('is-running'); }
+      else { btn.classList.add('busy'); }
+      btn.disabled = true;
+      btn.dataset.wasDisabled = '0';
+    }
     try {
       return await fn();
     } catch (err) {
       showToast((err && err.message) || tr('opFailed'), 'error', 5600);
       return undefined;
     } finally {
-      if (btn && btn.isConnected) { btn.classList.remove('busy'); btn.disabled = false; }
+      if (btn && btn.isConnected) {
+        btn.classList.remove('busy');
+        if (isIconBtn) { delete btn.dataset.busy; btn.classList.remove('is-running'); }
+        btn.disabled = false;
+      }
+      renderActionButtons();
     }
   }
 
@@ -332,21 +391,91 @@
     state._refreshTimer = setTimeout(() => { refreshLibrary(); }, delay);
   }
 
-  function applyJob(type, job) {
-    if (!job || !job.status) return;
-    state.jobs[type] = job;
-    clearTimeout(state._doneTimers[type]);
-    if (job.status === 'done' || job.status === 'error') {
-      const stamp = job.finishedAt || job.updatedAt || '';
-      const wait = type === 'pipeline' ? 9000 : (job.status === 'done' ? 3000 : 9000);
-      state._doneTimers[type] = setTimeout(() => {
-        const cur = state.jobs[type];
-        if (cur && cur.status === job.status && (cur.finishedAt || cur.updatedAt || '') === stamp) {
-          state.jobs[type] = { status: 'idle' };
+  function clearDockTimers() {
+    clearTimeout(state._dockCollapseTimer); state._dockCollapseTimer = null;
+    clearTimeout(state._dockFadeTimer); state._dockFadeTimer = null;
+    clearTimeout(state._dockHideTimer); state._dockHideTimer = null;
+  }
+
+  function activeDockEntries() {
+    const entries = [];
+    const pipe = state.jobs.pipeline;
+    if (pipe && ['running', 'paused', 'done', 'error'].includes(pipe.status)) {
+      entries.push(['pipeline', pipe]);
+    } else {
+      for (const type of ['scan', 'scrape', 'align']) {
+        const job = state.jobs[type];
+        if (job && ['running', 'paused', 'done', 'error'].includes(job.status)) entries.push([type, job]);
+      }
+    }
+    return entries;
+  }
+
+  function scheduleDockAutoCollapse() {
+    clearDockTimers();
+    const entries = activeDockEntries();
+    if (!entries.length) {
+      state.dockMode = 'hidden';
+      state.dockBadgeFading = false;
+      return;
+    }
+    const anyLive = entries.some(([, j]) => j.status === 'running' || j.status === 'paused');
+    if (anyLive) return;
+    const startBadgeFade = () => {
+      clearTimeout(state._dockFadeTimer);
+      state._dockFadeTimer = setTimeout(() => {
+        const cur = activeDockEntries();
+        if (!cur.length || cur.some(([, j]) => j.status === 'running' || j.status === 'paused')) return;
+        state.dockBadgeFading = true;
+        renderQueueDock();
+        state._dockHideTimer = setTimeout(() => {
+          const still = activeDockEntries();
+          if (still.some(([, j]) => j.status === 'running' || j.status === 'paused')) return;
+          for (const type of ['scan', 'scrape', 'align', 'pipeline']) {
+            const j = state.jobs[type];
+            if (j && (j.status === 'done' || j.status === 'error')) state.jobs[type] = { status: 'idle' };
+          }
+          state.dockMode = 'hidden';
+          state.dockBadgeFading = false;
           renderQueueDock();
           renderActionButtons();
-        }
-      }, wait);
+        }, 420);
+      }, 5000);
+    };
+    if (state.dockMode === 'expanded') {
+      state._dockCollapseTimer = setTimeout(() => {
+        const cur = activeDockEntries();
+        if (!cur.length || cur.some(([, j]) => j.status === 'running' || j.status === 'paused')) return;
+        state.dockMode = 'badge';
+        state.dockBadgeFading = false;
+        renderQueueDock();
+        startBadgeFade();
+      }, 3000);
+    } else if (state.dockMode === 'badge') {
+      startBadgeFade();
+    }
+  }
+
+  function applyJob(type, job) {
+    if (!job || !job.status) return;
+    const prevJob = state.jobs[type];
+    const wasLive = Boolean(prevJob && (prevJob.status === 'running' || prevJob.status === 'paused'));
+    state.jobs[type] = job;
+    clearTimeout(state._doneTimers[type]);
+    const entries = activeDockEntries();
+    if (!entries.length) {
+      clearDockTimers();
+      state.dockMode = 'hidden';
+      state.dockBadgeFading = false;
+    } else if (entries.some(([, j]) => j.status === 'running' || j.status === 'paused')) {
+      clearDockTimers();
+      state.dockBadgeFading = false;
+      // 新任务开始（或从完成态重新进入运行态）时重新展开浮窗；同一任务的进度事件不覆盖用户手动收起
+      if (!wasLive || state.dockMode === 'hidden') state.dockMode = 'expanded';
+    } else {
+      state.dockBadgeFading = false;
+      if (state.dockMode === 'hidden') state.dockMode = 'expanded';
+      scheduleDockAutoCollapse();
     }
     if (type === 'pipeline' && job.scan && job.scan.movieDirNotice) setScanNotice(job.scan);
     if (type === 'scan' && job.movieDirNotice) setScanNotice(job);
@@ -386,31 +515,37 @@
     return c;
   }
 
+  function applySidebarCollapsed() {
+    const sb = $('#sidebar');
+    if (sb) sb.classList.toggle('collapsed', Boolean(state.sidebarCollapsed));
+    const btn = $('#btn-sidebar-collapse');
+    if (btn) {
+      const tip = state.sidebarCollapsed ? tr('sidebarExpandTitle') : tr('sidebarCollapseTitle');
+      btn.title = tip;
+      btn.setAttribute('aria-label', tip);
+      btn.setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
+    }
+    const ver = $('#version-label');
+    if (ver) {
+      const verNum = (state.config && state.config.version) || (state.info && state.info.version) || '1.4.0';
+      ver.textContent = state.sidebarCollapsed ? `v${verNum}` : tr('whatsNewLink', { version: verNum });
+      ver.title = tr('whatsNewTitle');
+    }
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    state.sidebarCollapsed = Boolean(collapsed);
+    try { window.localStorage.setItem('cv.sidebarCollapsed', state.sidebarCollapsed ? '1' : '0'); } catch (_) { /* ignore */ }
+    applySidebarCollapsed();
+  }
+
   function renderSidebar() {
-    const cfg = state.config;
-    const c = computeCounts();
     const entriesCount = buildPosterEntries(state.movies).length;
     const navCount = $('#nav-count');
     if (navCount) navCount.textContent = String(entriesCount);
-    const ver = $('#version-label');
-    if (ver) {
-      const verNum = (cfg && cfg.version) || (state.info && state.info.version) || '1.3.0';
-      ver.textContent = tr('whatsNewLink', { version: verNum });
-      ver.title = tr('whatsNewTitle');
-    }
     const modeSel = $('#pipeline-mode-select');
     if (modeSel) modeSel.value = currentAlignMode();
-    const host = $('#side-stats');
-    if (host) {
-      const ready = c.aligned + c.calibrated + c.matched;
-      const pct = c.total ? Math.round((ready / c.total) * 100) : 0;
-      host.innerHTML = `
-        <div class="side-stats-compact">
-          <div>${esc(tr('sideStatsCompact', { items: entriesCount, files: c.total, ready }))}</div>
-          <div class="ss-bar"><i style="width:${pct}%"></i></div>
-        </div>
-      `;
-    }
+    applySidebarCollapsed();
     renderActionButtons();
     renderAiBadge();
     renderUpdaterBadge();
@@ -447,26 +582,116 @@
 
   function renderActionButtons() {
     const pipe = state.jobs.pipeline || { status: 'idle' };
-    const ps = $('#btn-pipeline');
-    const pipeText = pipe.status === 'paused' ? tr('btnPipelineResume', { stage: pipe.stageLabel || '' }) : (pipe.status === 'running' ? tr('btnPipelineRunning', { stage: pipe.stageLabel || tr('stageInProgress') }) : tr('btnPipelineShort'));
-    if (ps) { ps.textContent = pipeText; ps.disabled = false; }
     const scan = state.jobs.scan || { status: 'idle' };
     const scrape = state.jobs.scrape || { status: 'idle' };
     const align = state.jobs.align || { status: 'idle' };
     const fastOnly = currentAlignMode() === 'subtitle-only';
-    const map = [
-      ['#btn-scan', scan, tr('btnScanTopIdle'), tr('btnScanResume'), tr('btnScanRunning'), '⟳'],
-      ['#btn-scrape', scrape, tr('btnScrapeIdle'), tr('btnScrapeResume'), tr('btnScrapeRunning'), '✦'],
-      ['#btn-top-align', align, fastOnly ? tr('btnAlignFastTopIdle') : tr('btnAlignStdTopIdle'), fastOnly ? tr('btnAlignFastResume') : tr('btnAlignStdResume'), fastOnly ? tr('btnAlignFastRunning') : tr('btnAlignStdRunning'), '◎'],
-    ];
-    for (const [sel, job, idleText, pausedText, runningText, ico] of map) {
+    const pipeRunning = pipe.status === 'running';
+    const pipePaused = pipe.status === 'paused';
+    const emptyLib = state.movies.length === 0;
+    const hasFolders = Boolean(state.config && Array.isArray(state.config.folders) && state.config.folders.length > 0);
+
+    const setIconState = (sel, { running, paused, disabled, tip, aria }) => {
       const btn = $(sel);
-      if (!btn) continue;
-      const paused = job.status === 'paused';
-      const running = job.status === 'running';
-      btn.textContent = paused ? `▶ ${pausedText}` : (running ? `${runningText}` : `${ico} ${idleText}`);
-      btn.disabled = false;
+      if (!btn) return;
+      const busy = btn.dataset.busy === '1';
+      btn.classList.toggle('is-running', Boolean(running || busy));
+      btn.classList.toggle('is-paused', Boolean(!running && paused));
+      btn.disabled = Boolean(disabled || busy);
+      if (tip) {
+        btn.setAttribute('data-tip', tip);
+        btn.title = tip;
+      }
+      if (aria) btn.setAttribute('aria-label', aria);
+    };
+
+    // Pipeline icon button (always enabled even on empty library because it scans folders first)
+    const pipeTip = pipePaused
+      ? tr('btnPipelineResume', { stage: pipe.stageLabel || '' })
+      : (pipeRunning ? tr('btnPipelineRunning', { stage: pipe.stageLabel || tr('stageInProgress') }) : tr('tipPipeline'));
+    const pipeAria = pipePaused
+      ? tr('btnPipelineResume', { stage: pipe.stageLabel || '' })
+      : (pipeRunning ? tr('btnPipelineRunning', { stage: pipe.stageLabel || tr('stageInProgress') }) : tr('btnPipelineShort'));
+    setIconState('#btn-pipeline', {
+      running: pipeRunning,
+      paused: pipePaused,
+      disabled: false,
+      tip: pipeTip,
+      aria: pipeAria,
+    });
+
+    // Scrape icon button
+    const scrapeRun = scrape.status === 'running';
+    const scrapePause = scrape.status === 'paused';
+    const scrapeDisabled = pipeRunning || (emptyLib && !scrapeRun && !scrapePause);
+    const scrapeTip = pipeRunning
+      ? tr('tipDisabledPipelineBusy')
+      : (scrapeDisabled ? tr('tipDisabledEmpty')
+        : (scrapePause ? tr('tipPaused')
+          : (scrapeRun ? tr('tipRunning') : tr('tipScrape'))));
+    const scrapeAria = scrapePause ? tr('btnScrapeResume') : (scrapeRun ? tr('btnScrapeRunning') : tr('btnScrapeIdle'));
+    setIconState('#btn-scrape', {
+      running: scrapeRun,
+      paused: scrapePause,
+      disabled: scrapeDisabled,
+      tip: scrapeTip,
+      aria: scrapeAria,
+    });
+
+    // Align icon button
+    const alignRun = align.status === 'running';
+    const alignPause = align.status === 'paused';
+    const alignDisabled = pipeRunning || (emptyLib && !alignRun && !alignPause);
+    const alignIdleTip = fastOnly ? tr('tipAlignFast') : tr('tipAlignStd');
+    const alignTip = pipeRunning
+      ? tr('tipDisabledPipelineBusy')
+      : (alignDisabled ? tr('tipDisabledEmpty')
+        : (alignPause ? tr('tipPaused')
+          : (alignRun ? tr('tipRunning') : alignIdleTip)));
+    const alignAria = alignPause
+      ? (fastOnly ? tr('btnAlignFastResume') : tr('btnAlignStdResume'))
+      : (alignRun
+        ? (fastOnly ? tr('btnAlignFastRunning') : tr('btnAlignStdRunning'))
+        : (fastOnly ? tr('btnAlignFastTopIdle') : tr('btnAlignStdTopIdle')));
+    setIconState('#btn-top-align', {
+      running: alignRun,
+      paused: alignPause,
+      disabled: alignDisabled,
+      tip: alignTip,
+      aria: alignAria,
+    });
+
+    // Filter toggle tooltip
+    const filterBtn = $('#btn-toggle-filters');
+    if (filterBtn) {
+      filterBtn.setAttribute('data-tip', tr('tipFilters'));
+      filterBtn.title = tr('tipFilters');
     }
+
+    // Clear library icon button (disabled only when both movies and folders are empty)
+    const clearDisabled = emptyLib && !hasFolders;
+    setIconState('#btn-top-clear', {
+      running: false,
+      paused: false,
+      disabled: clearDisabled,
+      tip: clearDisabled ? tr('tipDisabledEmpty') : tr('tipClear'),
+      aria: tr('btnClearTop'),
+    });
+    renderViewToggle();
+
+    // FAB menu scan items (preserve SVG icons by updating only inner <span>)
+    const scanBtn = $('#btn-scan');
+    if (scanBtn) {
+      const span = scanBtn.querySelector('span');
+      if (span) {
+        span.textContent = scan.status === 'paused'
+          ? tr('btnScanResume')
+          : (scan.status === 'running' ? tr('btnScanRunning') : tr('fabScanNew'));
+      }
+      scanBtn.disabled = pipeRunning;
+    }
+    const rescanBtn = $('#btn-fab-rescan');
+    if (rescanBtn) rescanBtn.disabled = pipeRunning || scan.status === 'running';
   }
 
   function countForFilter(key) {
@@ -478,10 +703,42 @@
   function renderTabs() {
     const host = $('#status-tabs');
     if (!host) return;
-    host.innerHTML = getTabs().map((t) => `
+    const allTabs = getTabs();
+    const allTab = allTabs.find((t) => t.key === 'all') || allTabs[0];
+    const nonAll = allTabs.filter((t) => t.key !== 'all');
+    const visibleNonAll = nonAll.filter((t) => countForFilter(t.key) > 0 || state.statusFilter === t.key);
+    let primaryNonAll = visibleNonAll;
+    let overflowTabs = [];
+    if (visibleNonAll.length > 5) {
+      primaryNonAll = visibleNonAll.slice(0, 5);
+      overflowTabs = visibleNonAll.slice(5);
+      if (state.statusFilter !== 'all' && overflowTabs.some((t) => t.key === state.statusFilter)) {
+        const activeIdx = overflowTabs.findIndex((t) => t.key === state.statusFilter);
+        const [activeTab] = overflowTabs.splice(activeIdx, 1);
+        const demoted = primaryNonAll.pop();
+        primaryNonAll.push(activeTab);
+        if (demoted) overflowTabs.unshift(demoted);
+      }
+    }
+    const primaryTabs = [allTab, ...primaryNonAll].filter(Boolean);
+    host.innerHTML = primaryTabs.map((t) => `
       <button class="tab ${t.cls} ${state.statusFilter === t.key ? 'active' : ''}" data-status="${t.key}" role="tab" aria-selected="${state.statusFilter === t.key}">
         ${t.emoji ? `${t.emoji} ` : ''}${esc(t.label)} <span class="tab-count">${countForFilter(t.key)}</span>
       </button>`).join('');
+
+    const overflowSel = $('#filter-status-overflow');
+    if (overflowSel) {
+      if (overflowTabs.length > 0) {
+        overflowSel.classList.remove('hidden');
+        overflowSel.innerHTML = `<option value="">${esc(tr('filterStatusOverflowAll'))}</option>` + overflowTabs.map((t) =>
+          `<option value="${esc(t.key)}" ${state.statusFilter === t.key ? 'selected' : ''}>${t.emoji ? `${t.emoji} ` : ''}${esc(t.label)} (${countForFilter(t.key)})</option>`
+        ).join('');
+        overflowSel.value = overflowTabs.some((t) => t.key === state.statusFilter) ? state.statusFilter : '';
+      } else {
+        overflowSel.classList.add('hidden');
+        overflowSel.innerHTML = '';
+      }
+    }
   }
 
   function renderFilterOptions() {
@@ -789,6 +1046,12 @@
     if (!grid || !empty) return;
     const list = filteredMovies();
     const entries = buildPosterEntries(list);
+    const useShelf = shelfModeOn() && state.movies.length > 0 && entries.length > 0;
+    const shelfStage = $('#shelf-stage');
+    if (!useShelf) {
+      shelfTeardown();
+      if (shelfStage) shelfStage.classList.add('hidden');
+    }
     renderActiveFilters();
     renderAiSearchBanner();
     if (!state.movies.length) {
@@ -831,8 +1094,460 @@
       return;
     }
     empty.classList.add('hidden');
+    if (useShelf) {
+      grid.innerHTML = '';
+      renderShelf(entries);
+      return;
+    }
     grid.innerHTML = entries.map((e) => (e.kind === 'series' ? seriesCardHtml(e) : cardHtml(e.movie))).join('');
     markLoadedImages(grid);
+  }
+
+  // ------------------------------------------------------------------ 3D shelf view ("3D 流光墙")
+  // Pure CSS 3D stack: a single vertical column of tilted wide slabs, wheel/pointer inertial
+  // scrolling driven by rAF damping, focus linked to distance from the viewport focus line.
+  const SHELF_SLOT_RATIO = 0.23;
+  const SHELF_BUFFER = 4;
+  // 3D 流光墙阻尼收敛阈值（px）：步进判断、步进后吸附判断与停帧判断共用同一常量，
+  // 保证 moving === false 时 shelf.current === shelf.target（零残差，无停帧死区）。
+  const SHELF_SNAP_EPS = 0.08;
+  let shelf = null;
+
+  function shelfModeOn() {
+    return state.libraryViewMode !== 'grid';
+  }
+
+  function shelfReducedMotion() {
+    try { return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) { return false; }
+  }
+
+  function renderViewToggle() {
+    const btn = $('#btn-view-toggle');
+    if (!btn) return;
+    const shelfOn = shelfModeOn();
+    const gridIco = btn.querySelector('.vt-ico-grid');
+    const shelfIco = btn.querySelector('.vt-ico-shelf');
+    if (gridIco) gridIco.classList.toggle('hidden', shelfOn);
+    if (shelfIco) shelfIco.classList.toggle('hidden', !shelfOn);
+    const tip = shelfOn ? tr('viewToggleToGrid') : tr('viewToggleToShelf');
+    btn.setAttribute('data-tip', tip);
+    btn.title = tip;
+    btn.setAttribute('aria-label', tip);
+    btn.setAttribute('aria-pressed', shelfOn ? 'true' : 'false');
+  }
+
+  function applyLibraryViewMode(mode) {
+    state.libraryViewMode = mode === 'grid' ? 'grid' : 'shelf';
+    const on = state.libraryViewMode === 'shelf';
+    document.body.classList.toggle('shelf-mode', on);
+    renderViewToggle();
+  }
+
+  async function toggleLibraryViewMode() {
+    const next = state.libraryViewMode === 'grid' ? 'shelf' : 'grid';
+    applyLibraryViewMode(next);
+    renderGrid();
+    try {
+      const cfg = await invoke('config:update', { libraryViewMode: state.libraryViewMode });
+      if (cfg) state.config = cfg;
+    } catch (_) { /* keep local switch even if persisting fails */ }
+  }
+
+  function shelfStatusOf(entry) {
+    if (entry.kind === 'series') {
+      const total = entry.episodes.length;
+      if (entry.readyCount === total && total > 0) return 'aligned';
+      if (entry.mismatchCount > 0) return 'mismatch';
+      return entry.readyCount > 0 ? 'calibrated' : 'none';
+    }
+    return subStatusOf(entry.movie);
+  }
+
+  function shelfBoardHtml(entry) {
+    const isSeries = entry.kind === 'series';
+    const m = isSeries ? entry.rep : entry.movie;
+    const title = isSeries ? entry.title : movieTitle(m);
+    const url = posterUrl(m);
+    const st = shelfStatusOf(entry);
+    const rating = m.meta && m.meta.rating ? `★ ${Number(m.meta.rating).toFixed(1)}` : '';
+    return `<div class="shelf-slab">
+      <div class="shelf-spine">
+        <span class="shelf-rating">${esc(rating)}</span>
+        <span class="shelf-title">${esc(title)}</span>
+        <span class="shelf-status st-${st}" title="${esc(statusMeta(st).label)}"><i class="shelf-dot"></i></span>
+      </div>
+      <div class="shelf-cover">
+        ${placeholderHtml(m)}
+        ${url ? `<img src="${esc(url)}" decoding="async" alt="" draggable="false">` : ''}
+        <div class="shelf-sheen" aria-hidden="true"></div>
+      </div>
+      <div class="shelf-edge" aria-hidden="true"></div>
+    </div>`;
+  }
+
+  function shelfMeasure() {
+    const stage = shelf.stage;
+    const w = stage.clientWidth || 0;
+    const h = stage.clientHeight || 0;
+    if (!w || !h || !shelf.N) return false;
+    shelf.stageW = w;
+    shelf.stageH = h;
+    // 0.66 系数：rotateX(-56°) 下靠近观者的上沿会被透视放大（悬停抬升时约 ×1.19），保证焦点展板完整落在舞台内不裁切
+    shelf.bw = Math.round(Math.max(300, Math.min(880, w * 0.66)));
+    shelf.slot = Math.round(shelf.bw * SHELF_SLOT_RATIO);
+    shelf.bh = Math.round(shelf.slot * 1.55);
+    shelf.pad = Math.max(0, Math.round(h / 2 - shelf.slot / 2));
+    shelf.maxScroll = Math.max(0, (shelf.N - 1) * shelf.slot);
+    stage.style.setProperty('--shelf-bw', `${shelf.bw}px`);
+    stage.style.setProperty('--shelf-bh', `${shelf.bh}px`);
+    stage.style.setProperty('--shelf-slot', `${shelf.slot}px`);
+    return true;
+  }
+
+  function mountShelfBoard(i) {
+    let el = shelf.pool.get(i);
+    if (!el) {
+      const entry = shelf.entries[i];
+      el = document.createElement('div');
+      el.className = 'shelf-board';
+      el.id = `shelf-board-${i}`;
+      el.dataset.idx = String(i);
+      el.setAttribute('role', 'option');
+      el.setAttribute('aria-selected', 'false');
+      el.style.opacity = '0';
+      if (entry.kind === 'series') {
+        el.dataset.seriesKey = entry.seriesKey;
+        el.setAttribute('aria-label', entry.title);
+      } else {
+        el.dataset.id = entry.movie.id;
+        el.setAttribute('aria-label', movieTitle(entry.movie));
+      }
+      el.innerHTML = shelfBoardHtml(entry);
+      el._hover = 0;
+      shelf.pool.set(i, el);
+    }
+    shelf.track.appendChild(el);
+    shelf.mounted.set(i, el);
+    const img = el.querySelector('.shelf-cover img');
+    if (img && img.complete && img.naturalWidth > 0) img.classList.add('loaded');
+    return el;
+  }
+
+  function updateShelfMount() {
+    if (!shelf || shelf.reduced) return;
+    const first = Math.max(0, Math.floor(shelf.current / shelf.slot) - SHELF_BUFFER);
+    const last = Math.min(shelf.N - 1, Math.floor((shelf.current + shelf.stageH) / shelf.slot) + SHELF_BUFFER + 1);
+    for (const [idx, el] of Array.from(shelf.mounted.entries())) {
+      if (idx < first || idx > last) {
+        el.remove();
+        shelf.mounted.delete(idx);
+      }
+    }
+    if (shelf.pool.size > 40) {
+      for (const idx of Array.from(shelf.pool.keys())) {
+        if (!shelf.mounted.has(idx) && (idx < first - SHELF_BUFFER || idx > last + SHELF_BUFFER)) shelf.pool.delete(idx);
+      }
+    }
+    for (let i = first; i <= last; i += 1) {
+      if (!shelf.mounted.has(i)) mountShelfBoard(i);
+    }
+  }
+
+  function updateShelfFocus() {
+    if (!shelf) return;
+    if (shelf.focusId !== shelf.focusIdx) shelf.focusId = shelf.focusIdx;
+    for (const [i, el] of shelf.mounted) {
+      const on = i === shelf.focusIdx;
+      if (el.classList.contains('is-focus') !== on) el.classList.toggle('is-focus', on);
+      const sel = on ? 'true' : 'false';
+      if (el.getAttribute('aria-selected') !== sel) el.setAttribute('aria-selected', sel);
+    }
+  }
+
+  function applyShelfTransforms() {
+    if (!shelf || shelf.reduced) return false;
+    const stageH = shelf.stageH;
+    const slot = shelf.slot;
+    const bh = shelf.bh;
+    const current = shelf.current;
+    const range = slot * 2.0;
+    let hoverActive = false;
+    for (const [i, el] of shelf.mounted) {
+      const d = i * slot - current;
+      const t = Math.min(1, Math.abs(d) / range);
+      const e = 1 - t * t * (3 - 2 * t); // smoothstep: 1 at focus line → 0 two slots away
+      let h = el._hover || 0;
+      const hTarget = shelf.hoverIdx === i && !shelf.dragging ? 1 : 0;
+      h += (hTarget - h) * 0.16;
+      if (Math.abs(hTarget - h) < 0.004) h = hTarget;
+      el._hover = h;
+      if (h > 0.001 || hTarget > 0) hoverActive = true;
+      const rx = (66 - 10 * e) - 4 * h;           // 66° far → 56° focused, hover lifts flatter
+      const tz = (-85 + 130 * e) + 52 * h;        // -85px far → +45px focused, hover toward viewer
+      const scale = (0.93 + 0.135 * e) + 0.02 * h;
+      const opacity = 0.60 + 0.40 * e;
+      const ty = stageH / 2 + d - bh / 2;
+      el.style.transform = `translate3d(-50%, ${ty.toFixed(2)}px, ${tz.toFixed(2)}px) rotateX(${(-rx).toFixed(2)}deg) scale(${scale.toFixed(4)})`;
+      el.style.opacity = opacity.toFixed(3);
+    }
+    shelf.focusIdx = Math.max(0, Math.min(shelf.N - 1, Math.round(current / slot)));
+    updateShelfFocus();
+    return hoverActive;
+  }
+
+  function shelfTick() {
+    if (!shelf) return;
+    shelf.raf = null;
+    if (!shelf.active || shelf.reduced) return;
+    // 步进阈值、步进后吸附阈值与停帧阈值统一使用 SHELF_SNAP_EPS：
+    // 残差只要进入阈值内就直接对齐 target，因此 moving === false 时
+    // shelf.current === shelf.target（零残差），避免在停帧阈值处残留死区偏移。
+    const diff = shelf.target - shelf.current;
+    if (Math.abs(diff) > SHELF_SNAP_EPS) {
+      shelf.current += diff * 0.12; // exponential damping ≈ inertial glide
+      if (Math.abs(shelf.target - shelf.current) <= SHELF_SNAP_EPS) shelf.current = shelf.target;
+    } else {
+      shelf.current = shelf.target;
+    }
+    updateShelfMount();
+    const hoverActive = applyShelfTransforms();
+    const moving = Math.abs(shelf.target - shelf.current) > SHELF_SNAP_EPS;
+    if (shelf.active && (moving || hoverActive || shelf.dragging)) {
+      shelf.raf = requestAnimationFrame(shelfTick);
+    }
+  }
+
+  function shelfKick() {
+    if (!shelf || shelf.reduced || !shelf.active) return;
+    if (shelf.raf == null) shelf.raf = requestAnimationFrame(shelfTick);
+  }
+
+  function shelfRelayout() {
+    if (!shelf || !shelf.N) return;
+    if (!shelfMeasure()) return;
+    shelf.focusIdx = Math.max(0, Math.min(shelf.N - 1, shelf.focusIdx));
+    shelf.target = Math.max(0, Math.min(shelf.maxScroll, shelf.focusIdx * shelf.slot));
+    shelf.current = shelf.target;
+    shelf.active = state.view === 'library';
+    if (shelf.reduced) {
+      if (shelf.mounted.size !== shelf.N) {
+        shelf.mounted.forEach((el) => el.remove());
+        shelf.mounted.clear();
+        for (let i = 0; i < shelf.N; i += 1) mountShelfBoard(i);
+      }
+      updateShelfFocus();
+      return;
+    }
+    updateShelfMount();
+    applyShelfTransforms();
+    shelfKick();
+  }
+
+  function shelfWake() {
+    if (!shelf) return;
+    shelf.active = true;
+    if (!shelf.stageW || !shelf.track || !shelf.track.children.length) shelfRelayout();
+    else shelfKick();
+  }
+
+  function shelfPause() {
+    if (!shelf) return;
+    shelf.active = false;
+    if (shelf.raf) { cancelAnimationFrame(shelf.raf); shelf.raf = null; }
+  }
+
+  function shelfTeardown() {
+    if (shelf) {
+      if (shelf.raf) cancelAnimationFrame(shelf.raf);
+      shelf.raf = null;
+      shelf.active = false;
+      if (shelf.stage) {
+        shelf.stage.classList.remove('shelf-reduced');
+        shelf.stage.innerHTML = '';
+        shelf.stage.removeAttribute('aria-activedescendant');
+      }
+      shelf = null;
+    }
+    const stage = $('#shelf-stage');
+    if (stage) stage.classList.add('hidden');
+  }
+
+  function renderShelf(entries) {
+    const stage = $('#shelf-stage');
+    if (!stage) return;
+    const key = entries.map((e) => (e.kind === 'series' ? `s:${e.seriesKey}` : `m:${e.movie.id}`)).join('|');
+    const reduced = shelfReducedMotion();
+    if (!shelf) {
+      shelf = {
+        stage, track: null, entries: [], idsKey: '', mounted: new Map(), pool: new Map(),
+        raf: null, active: false, dragging: false, hoverIdx: -1, suppressClick: false,
+        reduced: false, target: 0, current: 0, focusIdx: 0, focusId: -1,
+        N: 0, stageW: 0, stageH: 0, slot: 0, bh: 0, bw: 0, pad: 0, maxScroll: 0,
+        dragMoved: false, dragStartY: 0, dragStartTarget: 0, dragLastY: 0, dragLastT: 0, dragVel: 0, dragPointerId: null,
+      };
+    }
+    const listChanged = shelf.idsKey !== key;
+    shelf.entries = entries;
+    shelf.idsKey = key;
+    shelf.N = entries.length;
+    shelf.reduced = reduced;
+    shelf.hoverIdx = -1;
+    stage.classList.remove('hidden');
+    stage.classList.toggle('shelf-reduced', reduced);
+    stage.setAttribute('aria-label', `${tr('shelfAria')} · ${tr('shelfHelp')}`);
+    stage.removeAttribute('aria-activedescendant');
+    shelf.mounted.forEach((el) => el.remove());
+    shelf.mounted.clear();
+    shelf.pool.clear();
+    stage.innerHTML = '<div class="shelf-track"></div>';
+    shelf.track = stage.firstElementChild;
+    shelf.focusId = -1;
+    if (!shelfMeasure()) { shelf.active = false; shelf.track.innerHTML = ''; return; }
+    if (listChanged) {
+      shelf.focusIdx = 0; shelf.target = 0; shelf.current = 0;
+      if (!reduced) {
+        shelf.track.classList.remove('shelf-reflow');
+        void shelf.track.offsetWidth;
+        shelf.track.classList.add('shelf-reflow');
+      }
+    }
+    shelf.focusIdx = Math.max(0, Math.min(shelf.N - 1, shelf.focusIdx));
+    shelf.target = Math.max(0, Math.min(shelf.maxScroll, shelf.target));
+    shelf.current = shelf.target;
+    shelf.active = state.view === 'library';
+    if (reduced) {
+      for (let i = 0; i < shelf.N; i += 1) mountShelfBoard(i);
+      shelf.focusIdx = Math.max(0, Math.min(shelf.N - 1, Math.round(shelf.target / shelf.slot)));
+      updateShelfFocus();
+      return;
+    }
+    updateShelfMount();
+    applyShelfTransforms();
+    shelfKick();
+  }
+
+  function onShelfWheel(e) {
+    if (!shelf || shelf.reduced || !shelf.active) return;
+    e.preventDefault();
+    let delta = e.deltaY || 0;
+    if (e.deltaMode === 1) delta *= 34;
+    else if (e.deltaMode === 2) delta *= shelf.stageH;
+    delta = Math.max(-shelf.slot * 2.2, Math.min(shelf.slot * 2.2, delta));
+    shelf.target = Math.max(0, Math.min(shelf.maxScroll, shelf.target + delta));
+    shelfKick();
+  }
+
+  function onShelfPointerDown(e) {
+    if (!shelf || shelf.reduced || !shelf.active) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    shelf.dragging = true;
+    shelf.dragMoved = false;
+    shelf.dragStartY = e.clientY;
+    shelf.dragStartTarget = shelf.target;
+    shelf.dragLastY = e.clientY;
+    shelf.dragLastT = performance.now();
+    shelf.dragVel = 0;
+    shelf.dragPointerId = e.pointerId;
+    try { if (e.currentTarget && e.currentTarget.setPointerCapture && e.pointerId !== undefined) e.currentTarget.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+  }
+
+  function onShelfPointerMove(e) {
+    if (!shelf || !shelf.dragging) return;
+    if (shelf.dragPointerId !== null && e.pointerId !== undefined && e.pointerId !== shelf.dragPointerId) return;
+    const dy = shelf.dragStartY - e.clientY;
+    if (!shelf.dragMoved && Math.abs(dy) > 5) shelf.dragMoved = true;
+    if (!shelf.dragMoved) return;
+    const now = performance.now();
+    const dt = Math.max(1, now - shelf.dragLastT);
+    shelf.dragVel = (shelf.dragLastY - e.clientY) / dt;
+    shelf.dragLastY = e.clientY;
+    shelf.dragLastT = now;
+    shelf.hoverIdx = -1;
+    shelf.target = Math.max(0, Math.min(shelf.maxScroll, shelf.dragStartTarget + dy * 1.15));
+    shelfKick();
+  }
+
+  function onShelfPointerUp(e) {
+    if (!shelf || !shelf.dragging) return;
+    if (shelf.dragPointerId !== null && e && e.pointerId !== undefined && e.pointerId !== shelf.dragPointerId) return;
+    shelf.dragging = false;
+    if (shelf.dragMoved) {
+      const v = Math.max(-2.4, Math.min(2.4, shelf.dragVel || 0));
+      shelf.target = Math.max(0, Math.min(shelf.maxScroll, shelf.target + v * 260));
+      shelf.suppressClick = true;
+      setTimeout(() => { if (shelf) shelf.suppressClick = false; }, 140);
+      shelfKick();
+    } else {
+      shelf.suppressClick = false;
+    }
+    shelf.dragPointerId = null;
+    try { if (e && e.currentTarget && e.currentTarget.releasePointerCapture && e.pointerId !== undefined) e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+  }
+
+  function onShelfKeydown(e) {
+    if (!shelf || !shelf.active || !shelf.N) return;
+    if (shelf.reduced) {
+      const isNext = e.key === 'ArrowDown' || e.key === 'ArrowUp';
+      if (!isNext && e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      if (isNext) {
+        shelf.focusIdx = Math.max(0, Math.min(shelf.N - 1, shelf.focusIdx + (e.key === 'ArrowDown' ? 1 : -1)));
+        updateShelfFocus();
+        const el = shelf.mounted.get(shelf.focusIdx);
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+        return;
+      }
+      const entry = shelf.entries[shelf.focusIdx];
+      if (!entry) return;
+      if (entry.kind === 'series') openSeriesModal(entry.seriesKey);
+      else openDetail(entry.movie.id);
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      if (e.key === 'Home') shelf.target = 0;
+      else if (e.key === 'End') shelf.target = shelf.maxScroll;
+      else {
+        const dir = (e.key === 'ArrowDown' || e.key === 'PageDown') ? 1 : -1;
+        const step = (e.key === 'PageDown' || e.key === 'PageUp') ? 3 : 1;
+        const base = Math.round(shelf.target / shelf.slot) + dir * step;
+        shelf.target = Math.max(0, Math.min(shelf.maxScroll, base * shelf.slot));
+      }
+      shelfKick();
+      return;
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      const idx = Math.max(0, Math.min(shelf.N - 1, Math.round(shelf.target / shelf.slot)));
+      const entry = shelf.entries[idx];
+      if (!entry) return;
+      e.preventDefault();
+      if (entry.kind === 'series') openSeriesModal(entry.seriesKey);
+      else openDetail(entry.movie.id);
+    }
+  }
+
+  function onShelfClick(e) {
+    if (!shelf || shelf.suppressClick) return;
+    const b = e.target.closest('.shelf-board');
+    if (!b) return;
+    if (b.dataset.seriesKey) openSeriesModal(b.dataset.seriesKey);
+    else if (b.dataset.id) openDetail(b.dataset.id);
+  }
+
+  function onShelfMouseOver(e) {
+    if (!shelf || shelf.reduced) return;
+    const b = e.target.closest('.shelf-board');
+    if (!b) return;
+    const idx = Number(b.dataset.idx);
+    if (shelf.hoverIdx !== idx) { shelf.hoverIdx = idx; shelfKick(); }
+  }
+
+  function onShelfMouseOut(e) {
+    if (!shelf) return;
+    const b = e.target.closest('.shelf-board');
+    if (!b) return;
+    if (e.relatedTarget && b.contains(e.relatedTarget)) return;
+    if (shelf.hoverIdx === Number(b.dataset.idx)) { shelf.hoverIdx = -1; shelfKick(); }
   }
 
   // ------------------------------------------------------------------ AI semantic search (natural language → local library)
@@ -985,27 +1700,95 @@
     </div>`;
   }
 
+  function setFabMenuOpen(open) {
+    state.fabMenuOpen = Boolean(open);
+    const menu = $('#fab-menu');
+    const btn = $('#btn-fab');
+    if (menu) menu.classList.toggle('hidden', !state.fabMenuOpen);
+    if (btn) {
+      btn.classList.toggle('open', state.fabMenuOpen);
+      btn.setAttribute('aria-expanded', state.fabMenuOpen ? 'true' : 'false');
+    }
+  }
+
   function renderQueueDock() {
     const dock = $('#queue-dock');
-    if (!dock) return;
-    const entries = [];
-    const pipe = state.jobs.pipeline;
-    if (pipe && ['running', 'paused', 'done', 'error'].includes(pipe.status)) {
-      entries.push(['pipeline', pipe]);
-    } else {
-      for (const type of ['scan', 'scrape', 'align']) {
-        const job = state.jobs[type];
-        if (job && ['running', 'paused', 'done', 'error'].includes(job.status)) entries.push([type, job]);
-      }
+    const ringSvg = $('#fab-ring-svg');
+    const ringFill = $('#fab-ring-fill');
+    const badge = $('#fab-task-badge');
+    const fabBtn = $('#btn-fab');
+    const fabWrap = $('#fab-wrap');
+    const entries = activeDockEntries();
+
+    const isLib = state.view === 'library';
+    const hasLiveTask = entries.some(([, j]) => j.status === 'running' || j.status === 'paused');
+    const showDockUi = entries.length > 0 && (isLib || hasLiveTask);
+    if (fabBtn) fabBtn.classList.toggle('hidden', !isLib);
+    if (!isLib) setFabMenuOpen(false);
+    if (fabWrap) fabWrap.classList.toggle('hidden', !isLib && !showDockUi);
+
+    if (!showDockUi) {
+      if (dock) { dock.classList.add('hidden'); dock.innerHTML = ''; }
+      if (ringSvg) ringSvg.classList.add('hidden');
+      if (badge) { badge.classList.add('hidden'); badge.classList.remove('fading'); badge.innerHTML = ''; }
+      return;
     }
-    if (!entries.length) {
+
+    // Compute primary job progress for FAB ring & progress pill
+    const primary = entries.find(([, j]) => j.status === 'running')
+      || entries.find(([, j]) => j.status === 'paused')
+      || entries[0];
+    const [pType, pJob] = primary;
+    const pTotal = Math.max(0, Number(pJob.total) || 0);
+    const pDone = Math.max(0, Number(pJob.done) || 0);
+    const pPct = pJob.status === 'done'
+      ? 100
+      : (pType === 'pipeline'
+        ? Math.max(0, Math.min(100, Number(pJob.overallPct) || 0))
+        : (pTotal ? Math.min(100, Math.round((pDone / pTotal) * 100)) : (pJob.status === 'running' ? 12 : 0)));
+    const pLabels = {
+      scan: tr('qdScan'),
+      scrape: tr('qdScrape'),
+      align: tr('qdAlign'),
+      pipeline: tr('qdPipeline'),
+    };
+    const pLabel = pLabels[pType] || pType;
+
+    // Outer SVG ring on FAB (circumference = 2 * pi * 29.5 ≈ 185.35)
+    if (ringSvg && ringFill) {
+      const showRing = isLib && !state.dockBadgeFading;
+      ringSvg.classList.toggle('hidden', !showRing);
+      const circ = 185.35;
+      ringFill.style.strokeDashoffset = (circ * (1 - pPct / 100)).toFixed(2);
+    }
+
+    // Clickable progress badge next to FAB
+    if (badge) {
+      badge.classList.remove('hidden');
+      badge.classList.toggle('fading', Boolean(state.dockBadgeFading));
+      let badgeText = tr('fabBadgeDone');
+      let dotCls = 'ok';
+      if (pJob.status === 'running') { badgeText = tr('fabBadgeRunning', { label: pLabel, pct: pPct }); dotCls = 'run'; }
+      else if (pJob.status === 'paused') { badgeText = tr('fabBadgePaused', { label: pLabel }); dotCls = 'pause'; }
+      else if (pJob.status === 'error') { badgeText = tr('fabBadgeError'); dotCls = 'err'; }
+      badge.innerHTML = `<span class="badge-dot ${dotCls}"></span><span>${esc(badgeText)}</span>`;
+      badge.setAttribute('aria-expanded', state.dockMode === 'expanded' ? 'true' : 'false');
+    }
+
+    // Expanded queue dock above-left of FAB
+    if (!dock) return;
+    if (state.dockMode !== 'expanded') {
       dock.classList.add('hidden');
       dock.innerHTML = '';
       return;
     }
     dock.classList.remove('hidden');
     const anyRunning = entries.some(([, j]) => j.status === 'running');
-    dock.innerHTML = `<div class="qd-head"><span class="qd-live">${esc(tr('qdLive'))}</span><span>${esc(anyRunning ? tr('qdLiveRunning') : tr('qdLiveIdle'))}</span></div>
+    dock.innerHTML = `<div class="qd-head">
+        <span class="qd-live">${esc(tr('qdLive'))}</span>
+        <span>${esc(anyRunning ? tr('qdLiveRunning') : tr('qdLiveIdle'))}</span>
+        <button type="button" class="qd-collapse-btn" data-q-collapse="1" title="${esc(tr('qdCollapse'))}" aria-label="${esc(tr('qdCollapse'))}">▾</button>
+      </div>
       <div class="qd-body">${entries.map(([t, j]) => qdItemHtml(t, j)).join('')}</div>`;
   }
 
@@ -1019,7 +1802,11 @@
     if (action === 'dismiss') {
       clearTimeout(state._doneTimers[type]);
       state.jobs[type] = { status: 'idle' };
-      if (type === 'pipeline') { state.jobs[type] = { status: 'idle' }; }
+      if (!activeDockEntries().length) {
+        clearDockTimers();
+        state.dockMode = 'hidden';
+        state.dockBadgeFading = false;
+      }
       renderQueueDock(); renderActionButtons();
       return;
     }
@@ -1037,14 +1824,24 @@
   function switchView(view) {
     state.view = view;
     $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.view === view));
+    const isLib = view === 'library';
+    const topbar = $('#library-topbar');
+    if (topbar) topbar.classList.toggle('hidden', !isLib);
+    const main = $('#main-scroll');
+    if (main) {
+      main.classList.toggle('view-non-library', !isLib);
+      main.scrollTop = 0;
+    }
+    if (!isLib) setFabMenuOpen(false);
     const lib = $('#view-library'); const set = $('#view-settings'); const ai = $('#view-ai');
     if (lib) lib.classList.toggle('hidden', view !== 'library');
     if (set) set.classList.toggle('hidden', view !== 'settings');
     if (ai) ai.classList.toggle('hidden', view !== 'ai');
     if (view === 'settings') renderSettings();
     if (view === 'ai') { renderAiPanel(); refreshAiState(true); }
-    const main = $('#main-scroll');
-    if (main) main.scrollTop = 0;
+    if (isLib) { if (shelf && shelf.entries.length) shelfWake(); }
+    else shelfPause();
+    renderQueueDock();
   }
 
   function renderAll() {
@@ -1239,10 +2036,15 @@
     return '';
   }
 
+  function infoTipHtml(detailHtmlText) {
+    if (!detailHtmlText) return '';
+    return `<span class="info-tip" tabindex="0" aria-label="${esc(tr('setInfoTipAria'))}">i<span class="info-tip-pop" role="tooltip">${detailHtmlText}</span></span>`;
+  }
+
   function updaterCardHtml(cfg) {
     const u = state.updater || {
       status: 'idle',
-      currentVersion: (cfg && cfg.version) || (state.info && state.info.version) || '1.3.0',
+      currentVersion: (cfg && cfg.version) || (state.info && state.info.version) || '1.4.0',
       updateAvailable: false,
     };
     const curVer = u.currentVersion || (cfg && cfg.version) || '—';
@@ -1297,10 +2099,10 @@
     return `
       <section class="card" id="settings-update-card">
         <div class="card-head">
-          <h2><span class="h-ico">⬆</span>${esc(tr('updaterTitle'))}</h2>
+          <h2><span class="h-ico">⬆</span>${esc(tr('updaterTitle'))}${infoTipHtml(tr('updaterHint'))}</h2>
           <span id="updater-status-badge">${updaterStatusBadgeHtml(u)}</span>
         </div>
-        <p class="hint">${tr('updaterHint')}</p>
+        <p class="hint">${esc(tr('setUpdaterShort'))}</p>
         <div class="info-grid">
           <div class="k">${esc(tr('updaterCurrentVer'))}</div><div class="v"><b>v${esc(curVer)}</b>${u.platform ? ` · ${esc(u.platform)}/${esc(u.arch || '')}` : ''}${u.isPortable ? ` · ${esc(tr('updaterPortable'))}` : ''}</div>
           <div class="k">${esc(tr('updaterLastChecked'))}</div><div class="v" id="updater-last-checked">${esc(lastChecked)}</div>
@@ -1383,6 +2185,7 @@
           <h2><span class="h-ico">🗣️</span>${esc(tr('langCardTitle'))}</h2>
           <span class="key-badge set">${esc(currentUiLang())} · ${esc(subLang)}</span>
         </div>
+        <p class="hint">${esc(tr('setLangShort'))}</p>
         <div class="lang-grid">
           <div class="lang-field">
             <label for="settings-ui-lang">${esc(tr('langUiLabel'))}</label>
@@ -1519,18 +2322,19 @@
 
     const attrList = (cat.attributions || []).map((a) => `<li><b>${esc(a.name)}</b>: ${esc(a.text)}</li>`).join('');
 
+    const provDetailTip = `${esc(preset === 'global' ? tr('presetGlobalDesc') : tr('presetCnDesc'))} · ${esc(tr('providerHintExtra'))}`;
     return `
       <section class="card" id="settings-providers-card">
         <div class="card-head">
-          <h2><span class="h-ico">🔌</span>${esc(tr('providerCardTitle'))}</h2>
+          <h2><span class="h-ico">🔌</span>${esc(tr('providerCardTitle'))}${infoTipHtml(provDetailTip)}</h2>
           <span class="key-badge set">${esc(preset === 'cn' ? tr('presetBadgeCn') : (preset === 'global' ? tr('presetBadgeGlobal') : tr('presetBadgeCustom')))}</span>
         </div>
+        <p class="hint">${esc(tr('setProvidersShort'))}</p>
         <div class="preset-row">
           <button class="preset-btn ${preset === 'cn' ? 'active' : ''}" id="btn-preset-cn" data-settings-action="set-preset" data-preset="cn">${esc(tr('presetCn'))}</button>
           <button class="preset-btn ${preset === 'global' ? 'active' : ''}" id="btn-preset-global" data-settings-action="set-preset" data-preset="global">${esc(tr('presetGlobal'))}</button>
           <button class="preset-btn ${preset === 'custom' ? 'active' : ''}" id="btn-preset-custom" data-settings-action="set-preset" data-preset="custom">${esc(tr('presetCustom'))}</button>
         </div>
-        <p class="hint" style="margin-top:4px">${esc(preset === 'global' ? tr('presetGlobalDesc') : tr('presetCnDesc'))} · ${esc(tr('providerHintExtra'))}</p>
         <div class="coverage-section">
           <h4>${esc(tr('metaProvidersTitle'))}</h4>
           <div class="provider-list" id="meta-provider-list">${renderList('metadata', metaOrder, metaEnabled, metaCatalogMap)}</div>
@@ -1577,25 +2381,44 @@
       return `<span class="key-badge ${ai.ready ? 'set' : 'unset'}">${esc(ai.ready ? tr('aiSummaryOn') : tr('aiSummaryOnPending'))}</span>`;
     })();
     const detectedPlayers = Array.isArray(cfg.detectedPlayers) ? cfg.detectedPlayers : [];
-    const detectedPlayersHtml = detectedPlayers.length
-      ? `<div class="player-detected-list"><span>${esc(tr('setPlayerDetected'))}</span>${detectedPlayers.map((p) => `<span class="player-pill" title="${esc(p.command || p.path || '')}">▶ ${esc(p.label || p.name || p.id)}</span>`).join('')}</div>`
-      : `<div class="player-detected-list"><span>${esc(tr('setPlayerNoneDetected'))}</span></div>`;
+    const selectedPlayerId = normPlayerIdClient(cfg.externalPlayerId);
+    const playerBadgeHtml = selectedPlayerId
+      ? `<span class="key-badge set">${esc(playerDisplayName(selectedPlayerId))}</span>`
+      : `<span class="key-badge unset" title="${esc(tr('setPlayerAutoBadge'))}">${esc(tr('setPlayerAutoOption'))}</span>`;
+    // 单选卡片只展示播放器名称；「自动选择」的说明与已探测播放器的命令路径放 title 悬停提示，不显示灰色副标题/id
+    const playerOptions = [{ id: '', label: tr('setPlayerAutoOption'), title: tr('setPlayerAutoOptionHint') }];
+    for (const p of detectedPlayers) {
+      const pid = normPlayerIdClient(p && p.id);
+      if (!pid || playerOptions.some((o) => o.id === pid)) continue;
+      const label = pid === 'default' ? tr('playerDefaultLabel') : (pid === 'custom' ? tr('setPlayerCustomLabel') : (p.label || p.name || pid));
+      playerOptions.push({ id: pid, label, command: p.command || p.path || '' });
+    }
+    if (!playerOptions.some((o) => o.id === 'default')) playerOptions.push({ id: 'default', label: tr('playerDefaultLabel') });
+    const detectedPlayersHtml = `<div class="player-option-list" role="radiogroup" aria-label="${esc(tr('setPlayerTitle'))}">
+      ${playerOptions.map((o) => {
+        const sel = o.id === selectedPlayerId;
+        return `<button type="button" class="player-option ${sel ? 'selected' : ''}" role="radio" aria-checked="${sel ? 'true' : 'false'}" data-settings-action="pick-player-option" data-player-id="${esc(o.id)}" title="${esc(o.command || o.title || o.label)}">
+          <span class="po-radio" aria-hidden="true">${sel ? '✓' : ''}</span>
+          <span class="po-label">${esc(o.label)}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
     root.innerHTML = `
       <section class="card">
         <div class="card-head">
-          <h2><span class="h-ico">▣</span>${esc(tr('foldersTitle'))}</h2>
+          <h2><span class="h-ico">▣</span>${esc(tr('foldersTitle'))}${infoTipHtml(tr('foldersHint'))}</h2>
           <button class="btn btn-primary btn-small" data-settings-action="add-folder">${esc(tr('foldersAddBtn'))}</button>
         </div>
-        <p class="hint">${tr('foldersHint')}</p>
+        <p class="hint">${esc(tr('setFoldersShort'))}</p>
         ${foldersHtml}
       </section>
 
       <section class="card" id="settings-player-card">
         <div class="card-head">
-          <h2><span class="h-ico">▶</span>${esc(tr('setPlayerTitle'))}</h2>
-          ${cfg.externalPlayerPath ? `<span class="key-badge set">${esc(tr('keyOptSet'))}</span>` : `<span class="key-badge unset">${esc(tr('setPlayerAutoBadge'))}</span>`}
+          <h2><span class="h-ico">▶</span>${esc(tr('setPlayerTitle'))}${infoTipHtml(esc(tr('setPlayerDesc')))}</h2>
+          ${playerBadgeHtml}
         </div>
-        <p class="hint">${esc(tr('setPlayerDesc'))}</p>
+        <p class="hint">${esc(tr('setPlayerShort'))}</p>
         ${detectedPlayersHtml}
         <div class="key-row">
           <input class="input" id="external-player-input" type="text" autocomplete="off" spellcheck="false" value="${esc(cfg.externalPlayerPath || '')}" placeholder="${esc(tr('setPlayerPathPlaceholder'))}" aria-label="${esc(tr('setPlayerPathLabel'))}">
@@ -1612,16 +2435,16 @@
       ${providersCardHtml(cfg)}
 
       <section class="card">
-        <div class="card-head"><h2><span class="h-ico">✦</span>${esc(tr('doubanCardTitle'))}</h2><span class="key-badge set">${esc(tr('doubanCardBadge'))}</span></div>
-        <p class="hint">${tr('doubanCardHint')}</p>
+        <div class="card-head"><h2><span class="h-ico">✦</span>${esc(tr('doubanCardTitle'))}${infoTipHtml(tr('doubanCardHint'))}</h2><span class="key-badge set">${esc(tr('doubanCardBadge'))}</span></div>
+        <p class="hint">${esc(tr('setDoubanShort'))}</p>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <h2><span class="h-ico">🤖</span>${esc(tr('aiSummaryTitle'))}</h2>
+          <h2><span class="h-ico">🤖</span>${esc(tr('aiSummaryTitle'))}${infoTipHtml(tr('aiSummaryHint'))}</h2>
           ${aiBadgeHtml}
         </div>
-        <p class="hint">${tr('aiSummaryHint')}</p>
+        <p class="hint">${esc(tr('setAiShort'))}</p>
         <div class="card-actions">
           <button class="btn btn-accent btn-small" data-settings-action="open-ai">${esc(tr('aiSummaryBtn'))}</button>
         </div>
@@ -1629,10 +2452,10 @@
 
       <section class="card">
         <div class="card-head">
-          <h2><span class="h-ico">🎨</span>${esc(tr('tmdbCardTitle'))}</h2>
+          <h2><span class="h-ico">🎨</span>${esc(tr('tmdbCardTitle'))}${infoTipHtml(tr('tmdbCardHint'))}</h2>
           ${tmdbBadge}
         </div>
-        <p class="hint">${tr('tmdbCardHint')}</p>
+        <p class="hint">${esc(tr('setTmdbShort'))}</p>
         <div class="key-row">
           <input class="input" id="tmdb-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="${esc(cfg.tmdbKeySet ? tr('tmdbSavedPh') : tr('tmdbUnsetPh'))}">
           <button class="btn btn-accent btn-small" data-settings-action="save-tmdb">${esc(tr('tmdbSaveBtn'))}</button>
@@ -1642,10 +2465,10 @@
 
       <section class="card">
         <div class="card-head">
-          <h2><span class="h-ico">⌕</span>${esc(tr('assrtCardTitle'))}</h2>
+          <h2><span class="h-ico">⌕</span>${esc(tr('assrtCardTitle'))}${infoTipHtml(tr('assrtCardHint'))}</h2>
           ${assrtBadge}
         </div>
-        <p class="hint">${tr('assrtCardHint')}</p>
+        <p class="hint">${esc(tr('setAssrtShort'))}</p>
         <div class="key-row">
           <input class="input" id="assrt-token-input" type="password" autocomplete="off" spellcheck="false" placeholder="${esc(cfg.assrtTokenSet ? tr('assrtSavedPh') : tr('assrtUnsetPh'))}">
           <button class="btn btn-accent btn-small" data-settings-action="save-assrt">${esc(tr('assrtSaveBtn'))}</button>
@@ -1662,19 +2485,19 @@
           <div class="k">${esc(tr('envLocalFiles'))}</div><div class="v">${tr('envLocalFilesDesc')}</div>
         </div>
         <div class="card-actions">
-          <button class="btn btn-accent btn-small" id="btn-settings-whats-new" data-settings-action="open-whats-new">${esc(tr('whatsNewReopenBtn', { version: cfg.version || '1.3.0' }))}</button>
+          <button class="btn btn-accent btn-small" id="btn-settings-whats-new" data-settings-action="open-whats-new">${esc(tr('whatsNewReopenBtn', { version: cfg.version || '1.4.0' }))}</button>
           <button class="btn btn-ghost btn-small" data-settings-action="open-data">${esc(tr('envOpenData'))}</button>
           <button class="btn btn-ghost btn-small" data-settings-action="scan-all">${esc(tr('envScanAll'))}</button>
           <button class="btn btn-ghost btn-small" data-settings-action="scrape-missing">${esc(tr('envScrapeMissing'))}</button>
-          <button class="btn btn-danger btn-small" data-settings-action="clear-library" title="${esc(tr('btnClearTitle'))}">${esc(tr('envClearLib'))}</button>
         </div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <h2><span class="h-ico">◎</span>${esc(tr('alignRuleTitle'))}</h2>
+          <h2><span class="h-ico">◎</span>${esc(tr('alignRuleTitle'))}${infoTipHtml(`${tr('alignRuleHintHtml')}<ul class="tips" style="margin-top:6px">${tr('alignRuleTipsHtml')}</ul>`)}</h2>
           <span class="key-badge set">${esc(cfg.alignMode === 'subtitle-only' ? tr('alignRuleBadgeFast') : tr('alignRuleBadgeStd'))}</span>
         </div>
+        <p class="hint">${esc(tr('setAlignShort'))}</p>
         <div class="key-row" style="margin-top:8px">
           <label for="settings-align-mode" style="font-size:12.5px;color:var(--muted);font-weight:600">${esc(tr('alignRuleModeLabel'))}</label>
           <select id="settings-align-mode" class="select" data-settings-action="align-mode" style="flex:1 1 320px;max-width:460px">
@@ -1682,10 +2505,16 @@
             <option value="subtitle-only" ${cfg.alignMode === 'subtitle-only' ? 'selected' : ''}>${esc(tr('alignRuleOptFast'))}</option>
           </select>
         </div>
-        <p class="hint">${tr('alignRuleHintHtml')}</p>
-        <ul class="tips">
-          ${tr('alignRuleTipsHtml')}
-        </ul>
+      </section>
+
+      <section class="card card-danger" id="settings-danger-card">
+        <div class="card-head">
+          <h2><span class="h-ico">⚠</span>${esc(tr('setDangerCardTitle'))}</h2>
+        </div>
+        <p class="hint">${esc(tr('setDangerCardDesc'))}</p>
+        <div class="card-actions">
+          <button class="btn btn-danger btn-small" data-settings-action="clear-library" title="${esc(tr('btnClearTitle'))}">${esc(tr('envClearLib'))}</button>
+        </div>
       </section>
     `;
   }
@@ -2204,6 +3033,7 @@
 
   function openSeriesModal(seriesKey) {
     if (!seriesKey) return;
+    state.playerMenuOpen = false; state.playerMenuPos = null;
     state.seriesKey = seriesKey;
     state.seriesReturnKey = null;
     state.detailId = null;
@@ -2226,6 +3056,7 @@
       state.seriesReturnKey = returnToSeries || null;
       if (returnToSeries) state.seriesKey = null;
       state.detailId = id; state.detailMovie = movie; state.detailExpanded = false;
+      state.detailInfoOpen = false; state.playerMenuOpen = false; state.playerMenuPos = null;
       state.detailRemuxSafety = remuxSafety;
       state.detailRenderId = null;
       renderModals({ keepScroll: false });
@@ -2236,6 +3067,7 @@
   function closeDetail() {
     const backSeries = state.seriesReturnKey;
     state.detailId = null; state.detailMovie = null; state.detailExpanded = false;
+    state.detailInfoOpen = false; state.playerMenuOpen = false; state.playerMenuPos = null;
     state.detailRemuxSafety = null;
     state.seriesReturnKey = null;
     closeRematchSilent();
@@ -2313,9 +3145,10 @@
 
     return `<div class="modal-backdrop" data-modal="series">
       <div class="modal modal-series" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <button class="modal-close" data-action="close-series" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('detailCloseAria'))}">✕</button>
         <div class="modal-scroll" id="series-scroll">
-          <button class="modal-close" data-action="close-series" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('detailCloseAria'))}">✕</button>
           <div class="series-head">
+            ${url ? `<div class="detail-backdrop"><img class="detail-backdrop-img" src="${esc(url)}" alt="" aria-hidden="true"><div class="detail-backdrop-scrim"></div></div>` : ''}
             <div class="series-poster">
               ${placeholderHtml(rep)}
               ${url ? `<img src="${esc(url)}" alt="${esc(title)}">` : ''}
@@ -2351,7 +3184,7 @@
       const data = stateData || await invoke('whatsNew:state', currentUiLang());
       if (!data) return;
       state.whatsNew = {
-        version: data.version || (state.config && state.config.version) || '1.3.0',
+        version: data.version || (state.config && state.config.version) || '1.4.0',
         alwaysShow: Boolean(data.alwaysShowWhatsNew),
         notes: Array.isArray(data.notes) ? data.notes : [],
         fromStartup: Boolean(fromStartup),
@@ -2381,9 +3214,9 @@
     if (!wn) return '';
     const notes = wn.notes || [];
     const latest = notes[0] || {
-      version: wn.version || '1.3.0',
+      version: wn.version || '1.4.0',
       date: '',
-      headline: `CineVault v${wn.version || '1.3.0'}`,
+      headline: `CineVault v${wn.version || '1.4.0'}`,
       subtitle: '',
       highlights: [],
     };
@@ -2403,10 +3236,10 @@
             ${(h.highlights || []).length ? `<ul class="wn-hist-list">${h.highlights.map((x) => `<li><b>${esc(x.title || '')}</b>: ${esc(x.summary || '')}</li>`).join('')}</ul>` : ''}
           </div>`).join('')}
       </details>` : '';
-    return `<div class="modal-backdrop" data-modal="whatsnew" style="z-index:170">
+    return `<div class="modal-backdrop" data-modal="whatsnew" style="z-index:550">
       <div class="modal modal-whatsnew" id="whats-new-modal" role="dialog" aria-modal="true" aria-label="${esc(tr('whatsNewTitle'))}">
+        <button class="modal-close" id="btn-whatsnew-close" data-action="whatsnew-close" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('closeLabel'))}">✕</button>
         <div class="modal-scroll">
-          <button class="modal-close" id="btn-whatsnew-close" data-action="whatsnew-close" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('closeLabel'))}">✕</button>
           <div class="wn-wrap">
             <div class="wn-head">
               <div class="wn-ver-pill">✨ v${esc(latest.version || wn.version)} · ${esc(tr('whatsNewBadge'))}${latest.date ? ` · ${esc(latest.date)}` : ''}</div>
@@ -2461,10 +3294,10 @@
     const statsHtml = active
       ? tr('clearStatsActive', { total, covers, active })
       : tr('clearStatsIdle', { total, covers });
-    return `<div class="modal-backdrop" data-modal="clear" style="z-index:160">
+    return `<div class="modal-backdrop" data-modal="clear" style="z-index:540">
       <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-label="${esc(tr('clearModalAria'))}">
+        <button class="modal-close" data-action="clear-cancel" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('closeLabel'))}">✕</button>
         <div class="modal-scroll">
-          <button class="modal-close" data-action="clear-cancel" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('closeLabel'))}">✕</button>
           <div class="confirm-card">
             <h2>${esc(tr('clearTitle'))}</h2>
             <div class="confirm-safe">${esc(tr('clearSafe'))}</div>
@@ -2487,11 +3320,15 @@
       const res = await invoke('library:clear', { clearFolders });
       for (const t of Object.keys(state._doneTimers)) clearTimeout(state._doneTimers[t]);
       state._doneTimers = {};
+      clearDockTimers();
+      state.dockMode = 'hidden';
+      state.dockBadgeFading = false;
       for (const t of Object.keys(state.jobs)) state.jobs[t] = { status: 'idle' };
       state.scanNotice = null;
       state.aiSemantic = null;
       state._aiSearchToken = (state._aiSearchToken || 0) + 1;
       state.detailId = null; state.detailMovie = null; state.detailExpanded = false;
+      state.detailInfoOpen = false; state.playerMenuOpen = false; state.playerMenuPos = null;
       state.seriesKey = null; state.seriesReturnKey = null;
       closeRematchSilent();
       cleanupPreviewBlob(); state.preview = null;
@@ -2609,15 +3446,20 @@
       mismatch: tr('aiChkMismatch'),
     };
     const label = labelMap[chk && chk.verdict] || tr('aiChkDone');
-    const result = chk
-      ? `<div class="ai-check-head"><b>${esc(label)}</b></div>
-        <div style="margin-top:4px">${esc(chk.summary || '')}</div>
-        ${(chk.issues || []).length ? `<ul>${chk.issues.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
-        <div class="src-note">${esc(tr('aiChkLinesAt', { n: Number(chk.linesChecked) || 0, time: fmtDateTime(chk.checkedAt) }))}</div>`
-      : `<div style="margin-top:4px">${esc(aiOn ? tr('aiChkUncheckedHint') : tr('aiChkDisabledHint'))}</div>`;
-    return `<div class="ai-check-card" id="ai-check-card">
-      <div class="ai-check-head"><b>${esc(tr('aiChkTitle'))}</b><button class="btn btn-tiny ${active ? 'btn-accent' : 'btn-ghost'}" data-action="ai-subtitle-check" ${active ? '' : 'disabled'} title="${esc(active ? tr('aiChkBtnTitle') : tr('aiChkNoSubTitle'))}">${esc(chk ? tr('aiChkBtnRetest') : tr('aiChkBtnRun'))}</button></div>
-      ${result}
+    const btn = `<button class="btn btn-tiny ${active ? 'btn-accent' : 'btn-ghost'}" data-action="ai-subtitle-check" ${active ? '' : 'disabled'} title="${esc(active ? tr('aiChkBtnTitle') : tr('aiChkNoSubTitle'))}">${esc(chk ? tr('aiChkBtnRetest') : tr('aiChkBtnRun'))}</button>`;
+    if (chk) {
+      const tipLines = [
+        chk.summary || '',
+        ...(Array.isArray(chk.issues) ? chk.issues : []),
+        tr('aiChkLinesAt', { n: Number(chk.linesChecked) || 0, time: fmtDateTime(chk.checkedAt) }),
+      ].filter(Boolean);
+      return `<div class="ai-check-card compact" id="ai-check-card" title="${esc(tipLines.join(' · '))}">
+        <div class="ai-check-head"><b>${esc(tr('aiChkTitle'))}</b><span class="ai-check-verdict">${esc(label)}</span>${btn}</div>
+      </div>`;
+    }
+    const hint = aiOn ? tr('aiChkUncheckedHint') : tr('aiChkDisabledHint');
+    return `<div class="ai-check-card compact" id="ai-check-card" title="${esc(hint)}">
+      <div class="ai-check-head"><b>${esc(tr('aiChkTitle'))}</b><span class="ai-check-verdict muted">${esc(tr('aiChkBtnRun'))}</span>${btn}</div>
     </div>`;
   }
 
@@ -2728,8 +3570,9 @@
     const year = movieYear(m);
     const url = posterUrl(m);
     const meta = m.meta || {};
+    const votesText = meta.rating && meta.ratingCount ? tr('detailRatingVotes', { count: fmtCount(meta.ratingCount) }) : '';
     const ratingHtml = meta.rating
-      ? `<span class="detail-rating">★ ${Number(meta.rating).toFixed(1)}<small>${meta.ratingCount ? esc(tr('detailRatingVotes', { count: fmtCount(meta.ratingCount) })) : ' / 10'}</small></span>`
+      ? `<span class="detail-rating" title="${esc(votesText ? `★ ${Number(meta.rating).toFixed(1)} · ${votesText}` : `★ ${Number(meta.rating).toFixed(1)} / 10`)}">★ ${Number(meta.rating).toFixed(1)}</span>`
       : '';
     const chips = [];
     if (meta.manual) chips.push(`<span class="kicker-chip manual">${esc(tr('detailChipManual'))}</span>`);
@@ -2744,9 +3587,6 @@
     if (meta.durations) chips.push(`<span class="kicker-chip">${esc(meta.durations)}</span>`);
     const genreChips = (meta.genres || []).map((g) => `<span class="chip-static">${esc(g)}</span>`).join('');
     const intro = meta.intro || '';
-    const introHtml = intro
-      ? `<p class="detail-intro ${state.detailExpanded ? 'expanded' : ''}">${esc(intro)}</p>${intro.length > 150 ? `<button class="intro-toggle" data-action="toggle-intro">${esc(state.detailExpanded ? tr('detailIntroCollapse') : tr('detailIntroExpand'))}</button>` : ''}`
-      : (scraped ? '' : `<p class="hint" style="margin-top:12px">${esc(tr('detailNoIntroHint'))}</p>`);
     const people = [];
     if (meta.directors && meta.directors.length) people.push(`<div class="people-line"><b>${esc(tr('detailDirector'))}</b>　${esc(meta.directors.slice(0, 4).join(' / '))}</div>`);
     if (meta.actors && meta.actors.length) people.push(`<div class="people-line"><b>${esc(tr('detailActors'))}</b>　${esc(meta.actors.slice(0, 8).join(' / '))}</div>`);
@@ -2770,9 +3610,16 @@
       : '';
     const embeddedReady = isEmbeddedMatched(m);
     const subFileLine = active
-      ? `${esc(tr('detailSubCurrent'))}<b style="color:#e7e9f0">${esc(activeName)}</b>　·　${esc(providerLabel(sub.source))}${sub.hashMatch ? esc(tr('detailSubCidMatch')) : ''}　·　${esc(sub.storage === 'app-data' ? tr('detailSubStorageApp') : tr('detailSubStorageDir'))}<br><span class="mono" style="font-size:10.5px">${esc(sub.activePath)}</span>${sub.origBackupPath ? `<br>${esc(tr('detailSubOrigBackup'))}<span class="mono" style="font-size:10.5px">${esc(sub.origBackupPath)}</span>` : ''}`
+      ? `<span class="sub-file-label">${esc(tr('detailSubCurrent'))}</span><b class="sub-file-name">${esc(activeName)}</b>`
       : (embeddedReady ? esc(tr('subEmbeddedReadyNote')) : esc(tr('detailSubNoneDesc')));
-    const statusPillBig = embeddedReady ? tr('subMatchedEmbedded') : sm.big;
+    const subFileTip = active
+      ? `${tr('detailSubCurrent')}${activeName} · ${providerLabel(sub.source)}${sub.hashMatch ? tr('detailSubCidMatch') : ''} · ${sub.storage === 'app-data' ? tr('detailSubStorageApp') : tr('detailSubStorageDir')} · ${sub.activePath}${sub.origBackupPath ? ` · ${tr('detailSubOrigBackup')}${sub.origBackupPath}` : ''}`
+      : '';
+    // 一键还原原始字幕后状态回到 unchecked，胶囊显示「⏳ 已还原」而非泛化的「待检查对齐」
+    const restoredPending = st === 'unchecked' && /已还原|已還原|\brestored\b/i.test(String(sub.summary || ''));
+    const statusPillBig = embeddedReady ? tr('subMatchedEmbedded') : (restoredPending ? tr('statusRestoredBig') : sm.big);
+    // 状态文案自带 emoji 指示（🟢/🟡/⏳…）时隐藏 CSS 圆点，避免「● 🟢 已对齐」双点并存；无 emoji 的「内置轨已匹配」仍保留圆点。
+    const statusPillHasIcon = /^\p{Emoji_Presentation}/u.test(statusPillBig);
     const candidateCount = Array.isArray(sub.candidates) ? sub.candidates.length : 0;
     const isImdbMeta = meta.source === 'imdb' || meta.matchedBy === 'imdb';
     const needsTranslate = latinOnly(meta.title) || latinOnly(meta.intro) || Boolean(meta.translatedByAi && isImdbMeta);
@@ -2780,87 +3627,138 @@
       ? `<div class="src-note">${esc(tr('detailSrcPrefix', { note: meta.sourceNote, ai: meta.translatedByAi ? tr('detailSrcAiDone') : '' }))}</div>`
       : '';
 
+    const resBadge = m.height
+      ? (m.height >= 2000 ? '4K' : (m.height >= 1000 ? '1080p' : (m.height >= 700 ? '720p' : `${m.height}p`)))
+      : '';
+    const durText = meta.durations || (m.durationSec ? fmtDurClock(m.durationSec) : '');
+    const heroMetaParts = [];
+    if (year) heroMetaParts.push(`<span>${esc(year)}</span>`);
+    if (durText) heroMetaParts.push(`<span>${esc(durText)}</span>`);
+    if (ratingHtml) heroMetaParts.push(ratingHtml);
+    if (resBadge) heroMetaParts.push(`<span class="detail-res">${esc(resBadge)}</span>`);
+
+    const subSummaryText = sub.summary || (st === 'none' ? tr('subNoneSummary') : '');
+    const subTip = [subSummaryText, ...(st === 'mismatch' ? reasons : [])].filter(Boolean).join(' · ');
+    const subTipAttr = subTip ? ` data-tip="${esc(subTip)}" title="${esc(subTip)}"` : '';
+    // 第一行只放类型；来源/年份/地区/时长统一在第二行，避免地区与时长在两行重复出现
+    const infoBlockHtml = state.detailInfoOpen
+      ? `<div class="detail-info-block" id="detail-info-block">
+          ${genreChips ? `<div class="chips info-chips">${genreChips}</div>` : ''}
+          ${chips.length ? `<div class="detail-kicker info-kicker">${chips.join('')}</div>` : ''}
+          ${intro ? `<p class="detail-intro info-intro">${esc(intro)}</p>` : (!scraped ? `<p class="hint info-no-intro">${esc(tr('detailNoIntroHint'))}</p>` : '')}
+          ${srcNote}
+          ${people.join('')}
+        </div>`
+      : '';
+    const prefPlayer = preferredPlayerId();
+    const playTip = prefPlayer ? tr('detailPlayWithTip', { player: playerDisplayName(prefPlayer) }) : tr('detailPlayAutoTip');
+    const playerMenuHtml = (() => {
+      if (!state.playerMenuOpen || !state.playerMenuPos) return '';
+      const { preferred, list } = playerMenuEntries();
+      const left = Math.max(8, Math.round(state.playerMenuPos.left));
+      const top = Math.max(8, Math.round(state.playerMenuPos.top));
+      return `<div class="player-menu" id="player-menu" role="menu" aria-label="${esc(tr('playerPickerTip'))}" style="left:${left}px;top:${top}px">
+        ${list.map((it) => {
+          const sel = it.id === preferred;
+          return `<button type="button" class="player-menu-item ${sel ? 'selected' : ''}" role="menuitemradio" aria-checked="${sel ? 'true' : 'false'}" data-action="player-pick" data-player-id="${esc(it.id)}" title="${esc(it.command || it.title || it.label)}">
+            <span class="pm-check" aria-hidden="true">${sel ? '✓' : ''}</span>
+            <span class="pm-label">${esc(it.label)}</span>
+          </button>`;
+        }).join('')}
+      </div>`;
+    })();
+
     return `<div class="modal-backdrop" data-modal="detail">
       <div class="modal" role="dialog" aria-modal="true" aria-label="${esc(tr('detailAria', { title }))}">
+        <button class="modal-close" data-action="close-detail" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('detailCloseAria'))}">✕</button>
         <div class="modal-scroll" id="detail-scroll">
-          <button class="modal-close" data-action="close-detail" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('detailCloseAria'))}">✕</button>
           <div class="detail-hero">
+            ${url ? `<div class="detail-backdrop"><img class="detail-backdrop-img" src="${esc(url)}" alt="" aria-hidden="true"><div class="detail-backdrop-scrim"></div></div>` : ''}
             <div class="detail-poster">
               <div class="poster">${placeholderHtml(m)}${url ? `<img src="${esc(url)}" alt="${esc(tr('detailPosterAlt', { title }))}">` : ''}</div>
             </div>
             <div class="detail-info">
-              <div class="detail-kicker">${chips.join('')}</div>
-              <h1 class="detail-title">${esc(title)}</h1>
-              ${orig && orig !== title ? `<div class="detail-subtitle">${esc(orig)}</div>` : ''}
-              <div class="detail-meta-row">
-                ${ratingHtml}
-                ${meta.pubdate ? `<span>${esc(meta.pubdate)}</span>` : ''}
-                ${meta.languages ? `<span>${esc(Array.isArray(meta.languages) ? meta.languages.join(' / ') : meta.languages)}</span>` : ''}
-              </div>
-              ${genreChips ? `<div class="chips">${genreChips}</div>` : ''}
-              ${introHtml}
-              ${srcNote}
-              ${people.join('')}
-              <div class="file-facts">${facts}</div>
+              <h1 class="detail-title" title="${esc(orig && orig !== title ? orig : title)}">${esc(title)}</h1>
+              ${heroMetaParts.length ? `<div class="detail-meta-row">${heroMetaParts.join('<span class="meta-dot">·</span>')}</div>` : ''}
               <div class="detail-actions">
-                <button class="btn btn-primary" data-action="play-external">${esc(tr('detailBtnPlayExt'))}</button>
-                <button class="btn btn-ghost" data-action="open-preview">${esc(tr('detailBtnPreview'))}</button>
-                <button class="btn btn-ghost" data-action="rematch-open">${esc(tr('detailBtnRematch'))}</button>
-                <button class="btn btn-ghost" data-action="open-folder">${esc(tr('detailBtnFolder'))}</button>
+                <div class="btn-play-split">
+                  <button type="button" class="btn-play-hero" data-action="play-external" data-tip="${esc(playTip)}" title="${esc(playTip)}" aria-label="${esc(playTip)}">
+                    <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="8 5.2 19 12 8 18.8" fill="currentColor" stroke="none"/></svg>
+                  </button>
+                  <button type="button" class="btn-play-caret" data-action="player-picker" data-tip="${esc(tr('playerPickerTip'))}" title="${esc(tr('playerPickerTip'))}" aria-label="${esc(tr('playerPickerTip'))}" aria-haspopup="menu" aria-expanded="${state.playerMenuOpen ? 'true' : 'false'}">
+                    <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6.5 9.5 12 15 17.5 9.5"/></svg>
+                  </button>
+                </div>
+                <button type="button" class="detail-icon-btn" data-action="open-preview" data-tip="${esc(tr('detailBtnPreview'))}" title="${esc(tr('detailBtnPreview'))}" aria-label="${esc(tr('detailBtnPreview'))}">
+                  <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.2 15.5 12 10 14.8" fill="currentColor" stroke="none"/></svg>
+                </button>
+                <button type="button" class="detail-icon-btn" data-action="open-folder" data-tip="${esc(tr('detailBtnFolder'))}" title="${esc(tr('detailBtnFolder'))}" aria-label="${esc(tr('detailBtnFolder'))}">
+                  <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H10l2 2.5h6.5A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11z"/></svg>
+                </button>
+                <button type="button" class="detail-icon-btn" data-action="rematch-open" data-tip="${esc(tr('detailMoreRematch'))}" title="${esc(tr('detailBtnRematch'))}" aria-label="${esc(tr('detailBtnRematch'))}">
+                  <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><polyline points="20 4 20 9.5 14.5 9.5"/></svg>
+                </button>
+                <button type="button" class="detail-icon-btn ${state.detailInfoOpen ? 'is-active' : ''}" data-action="toggle-info" data-tip="${esc(tr('detailInfoTip'))}" title="${esc(tr('detailInfoTip'))}" aria-label="${esc(tr('detailInfoTip'))}" aria-expanded="${state.detailInfoOpen ? 'true' : 'false'}">
+                  <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16.5"/><circle cx="12" cy="7.6" r="1" fill="currentColor" stroke="none"/></svg>
+                </button>
               </div>
+              ${infoBlockHtml}
             </div>
           </div>
 
           <div class="detail-body">
-            <section class="panel" id="sub-panel">
-              <div class="panel-head">
-                <div class="panel-title">${esc(tr('detailQuickSubTitle'))}</div>
-                <div class="panel-actions">
-                  <button class="btn btn-tiny btn-ghost" data-action="subtitle-align" title="${esc(tr('subBtnAlignTitle'))}">${esc(tr('subBtnAlign'))}</button>
-                  <button class="btn btn-tiny btn-ghost" data-action="subtitle-search" title="${esc(tr('subBtnSearchTitle'))}">${esc(tr('subBtnSearch'))}</button>
-                  <button class="btn btn-tiny btn-accent" data-action="subtitle-search-top" title="${esc(tr('subBtnSearchTopTitle'))}">${esc(tr('subBtnSearchTop'))}</button>
+            <section class="panel sub-panel-compact" id="sub-panel">
+              <div class="sub-status-row">
+                <span class="status-pill ${sm.pill}${statusPillHasIcon ? ' has-inline-icon' : ''}"${subTipAttr}><span class="sp-dot"></span>${esc(statusPillBig)}</span>
+                <div class="panel-actions sub-icon-actions">
+                  <button type="button" class="sub-icon-btn" data-action="subtitle-align" data-tip="${esc(tr('subBtnAlignTitle'))}" title="${esc(tr('subBtnAlignTitle'))}" aria-label="${esc(tr('subBtnAlign'))}">
+                    <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2"/><circle cx="12" cy="12" r="2.2"/><line x1="12" y1="2.5" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="21.5"/><line x1="2.5" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="21.5" y2="12"/></svg>
+                  </button>
+                  <button type="button" class="sub-icon-btn" data-action="subtitle-search" data-tip="${esc(tr('subBtnSearchTitle'))}" title="${esc(tr('subBtnSearchTitle'))}" aria-label="${esc(tr('subBtnSearch'))}">
+                    <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><line x1="20" y1="20" x2="15.2" y2="15.2"/></svg>
+                  </button>
+                  <button type="button" class="sub-icon-btn sub-icon-accent" data-action="subtitle-search-top" data-tip="${esc(tr('subBtnSearchTopTitle'))}" title="${esc(tr('subBtnSearchTopTitle'))}" aria-label="${esc(tr('subBtnSearchTop'))}">
+                    <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="5 5 13.5 12 5 19" fill="currentColor" stroke="none" opacity="0.35"/><polygon points="11 5 19.5 12 11 19" fill="currentColor" stroke="none"/></svg>
+                  </button>
                 </div>
               </div>
-              <div class="sub-hero">
-                <span class="status-pill ${sm.pill}"><span class="sp-dot"></span>${esc(statusPillBig)}</span>
-                <div class="sub-summary">${esc(sub.summary || (st === 'none' ? tr('subNoneSummary') : ''))}</div>
-              </div>
-              <div class="sub-file">${subFileLine}</div>
-              ${reasonsHtml}
-              ${aiSubCheckHtml(sub, active)}
-              ${active ? `<div class="manual-row">
-                <span class="manual-label">${esc(tr('subManualLabel'))}</span>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.5">−0.5s</button>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.1">−0.1s</button>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.1">+0.1s</button>
-                <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.5">+0.5s</button>
-                <span style="font-size:11.5px;color:var(--faint);margin-left:4px">${esc(tr('subManualHint'))}${Math.abs(Number(sub.manualOffsetSec) || 0) > 0.001 ? esc(tr('subManualCum', { val: fmtSigned(Number(sub.manualOffsetSec), 2) })) : ''}</span>
-              </div>
-              <div class="split-actions">
-                <button class="btn btn-tiny btn-ghost" data-action="subtitle-restore" ${sub.origBackupPath ? '' : 'disabled'} title="${esc(sub.origBackupPath ? tr('subRestoreTitle') : tr('subRestoreDisabledTitle'))}">${esc(tr('subRestoreBtn'))}</button>
-                <span style="font-size:11.5px;color:var(--faint)">${sub.backupPath ? esc(tr('subBackupFile', { file: String(sub.backupPath).split(/[\\/]/).pop() })) : ''}</span>
-                <span class="spacer"></span>
-                <span style="font-size:11.5px;color:var(--faint)">${esc(tr('subAlgoFooter'))}</span>
-              </div>` : ''}
             </section>
 
-            ${candidateCount ? `<section class="panel">
-              <div class="panel-head">
-                <div class="panel-title">${esc(tr('candPanelTitle'))} <span style="font-weight:500;color:var(--faint);font-size:12px">${esc(tr('candFoundCount', { n: candidateCount }))}</span></div>
-                <div class="panel-actions">
-                  <button class="btn btn-tiny btn-ghost" data-action="open-subhd">${esc(tr('candSearchSubhdBtn', { q: meta.title || (m.parsed && m.parsed.cleanTitle) || '' }))}</button>
-                </div>
-              </div>
-              ${candidatesHtml(m, sub)}
-            </section>` : ''}
-
             <details class="detail-advanced">
-              <summary>
-                <span>⚙ ${esc(tr('detailAdvancedTitle'))}</span>
-                <span class="adv-sub">${esc(tr('detailAdvancedHint'))}</span>
-                <span class="adv-caret">▾</span>
+              <summary title="${esc(tr('detailAdvancedHint'))}">
+                <span class="adv-sum-ico"><svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2.2" fill="#121620"/><circle cx="15" cy="12" r="2.2" fill="#121620"/><circle cx="8" cy="17" r="2.2" fill="#121620"/></svg></span>
+                <span class="adv-sum-text">${esc(tr('detailMoreShort'))}</span>
+                <span class="adv-caret" aria-hidden="true">▾</span>
               </summary>
               <div class="detail-advanced-body">
+                ${reasonsHtml}
+                ${candidateCount ? `<section class="panel">
+                  <div class="panel-head">
+                    <div class="panel-title">${esc(tr('candPanelTitle'))} <span style="font-weight:500;color:var(--faint);font-size:12px">${esc(tr('candFoundCount', { n: candidateCount }))}</span></div>
+                    <div class="panel-actions">
+                      <button class="btn btn-tiny btn-ghost" data-action="open-subhd">${esc(tr('candSearchSubhdBtn', { q: meta.title || (m.parsed && m.parsed.cleanTitle) || '' }))}</button>
+                    </div>
+                  </div>
+                  ${candidatesHtml(m, sub)}
+                </section>` : ''}
+                <section class="panel">
+                  <div class="sub-file sub-file-compact" title="${esc(subFileTip)}">${subFileLine}</div>
+                  ${aiSubCheckHtml(sub, active)}
+                  ${active ? `<div class="manual-row" title="${esc(tr('subManualHint'))}">
+                    <span class="manual-label">${esc(tr('subManualLabel'))}</span>
+                    <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.5">−0.5s</button>
+                    <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="-0.1">−0.1s</button>
+                    <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.1">+0.1s</button>
+                    <button class="btn btn-tiny btn-ghost shift" data-action="manual-shift" data-delta="0.5">+0.5s</button>
+                    ${Math.abs(Number(sub.manualOffsetSec) || 0) > 0.001 ? `<span class="manual-cum">${esc(tr('subManualCum', { val: fmtSigned(Number(sub.manualOffsetSec), 2) }))}</span>` : ''}
+                  </div>
+                  <div class="split-actions">
+                    <button class="btn btn-tiny btn-ghost" data-action="subtitle-restore" ${sub.origBackupPath ? '' : 'disabled'} title="${esc(sub.origBackupPath ? tr('subRestoreTitle') : tr('subRestoreDisabledTitle'))}">${esc(tr('subRestoreBtn'))}</button>
+                    <span style="font-size:11.5px;color:var(--faint)">${sub.backupPath ? esc(tr('subBackupFile', { file: String(sub.backupPath).split(/[\\/]/).pop() })) : ''}</span>
+                    <span class="spacer"></span>
+                    <span style="font-size:11.5px;color:var(--faint)">${esc(tr('subAlgoFooter'))}</span>
+                  </div>` : ''}
+                </section>
                 <div class="detail-actions" style="margin-top:0">
                   <button class="btn btn-tiny btn-ghost" data-action="subhd">${esc(tr('detailBtnSubhd'))}</button>
                   ${meta.detailUrl ? `<button class="btn btn-tiny btn-ghost" data-action="open-douban">${esc(isImdbMeta ? tr('detailBtnImdb') : tr('detailBtnDouban'))}</button>` : ''}
@@ -2886,8 +3784,10 @@
                   <div class="panel-head"><div class="panel-title">${esc(tr('detailFileTitle'))}</div>
                     <div class="panel-actions"><button class="btn btn-tiny btn-ghost" data-action="open-folder">${esc(tr('detailShowInFolder'))}</button></div>
                   </div>
+                  <div class="file-facts" style="margin:0 0 10px">${facts}</div>
                   <div class="info-grid">
-                    <div class="k">${esc(tr('detailKeyPath'))}</div><div class="v"><span class="mono">${esc(m.path)}</span></div>
+                    <div class="k">${esc(tr('detailKeyPath'))}</div>
+                    <div class="v"><div class="path-copy-row"><span class="mono">${esc(m.path)}</span><button type="button" class="btn-copy-path" data-action="copy-path" title="${esc(tr('detailCopyPath'))}">${esc(tr('detailCopyPath'))}</button></div></div>
                     <div class="k">${esc(tr('detailKeyOrigName'))}</div><div class="v">${esc(m.filename)} <span style="color:var(--faint)">${esc(tr('detailOrigNameKeep'))}</span></div>
                     <div class="k">${esc(tr('detailKeyCleanTitle'))}</div><div class="v">${esc((m.parsed && m.parsed.cleanTitle) || '—')}${m.parsed && m.parsed.year ? esc(tr('detailYearTag', { year: m.parsed.year })) : esc(tr('detailYearUnknownTag'))}${m.parsed && m.parsed.isChinese ? esc(tr('detailChineseTitleTag')) : ''}</div>
                     <div class="k">${esc(tr('detailKeyQueries'))}</div><div class="v">${esc(((m.parsed && m.parsed.queries) || []).join('  /  ') || '—')}</div>
@@ -2900,6 +3800,7 @@
           </div>
         </div>
       </div>
+      ${playerMenuHtml}
     </div>`;
   }
 
@@ -2911,10 +3812,10 @@
     const seriesEps = rm.fromSeriesKey ? seriesEpisodesAll(rm.fromSeriesKey) : [];
     const current = seriesEps.length ? seriesTitleOf(seriesEps) : (movie ? movieTitle(movie) : '');
     const modalTitle = rm.isSeries ? tr('rematchSeriesTitle') : tr('rematchTitle');
-    return `<div class="modal-backdrop" data-modal="rematch" style="z-index:140">
+    return `<div class="modal-backdrop" data-modal="rematch" style="z-index:520">
       <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-label="${esc(tr('rematchAria'))}">
+        <button class="modal-close" data-action="close-rematch" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('rematchCloseAria'))}">✕</button>
         <div class="modal-scroll">
-          <button class="modal-close" data-action="close-rematch" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('rematchCloseAria'))}">✕</button>
           <div class="rematch-head">
             <h2>${esc(modalTitle)}</h2>
             <p>${tr('rematchCurrentDesc', { current: esc(current || '—') })}</p>
@@ -3102,10 +4003,10 @@
     const headDesc = p.subMode === 'off'
       ? tr('previewSubOffNotice')
       : (p.loadingEmbedded ? tr('previewEmbeddedLoading') : (p.ready ? (hasSub ? tr('previewDescSub') : tr('previewDescNoSub')) : tr('previewDescLoading')));
-    return `<div class="modal-backdrop" data-modal="preview" style="z-index:150">
+    return `<div class="modal-backdrop" data-modal="preview" style="z-index:530">
       <div class="modal modal-preview" role="dialog" aria-modal="true" aria-label="${esc(tr('previewTitle'))}">
+        <button class="modal-close" data-action="close-preview" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('previewCloseAria'))}">✕</button>
         <div class="modal-scroll">
-          <button class="modal-close" data-action="close-preview" title="${esc(tr('closeEscTitle'))}" aria-label="${esc(tr('previewCloseAria'))}">✕</button>
           <div class="preview-head">
             <h2>▷ ${esc(tr('previewTitle'))} · ${esc(title)}</h2>
             <p id="preview-head-desc">${esc(headDesc)}</p>
@@ -3370,13 +4271,89 @@
     else showToast(sub.summary || tr('toastAlignDoneFallback'), 'info', 3600);
   }
 
+  async function playExternalFlow(btn, movieId, playerId) {
+    await withBtnBusy(btn, async () => {
+      try {
+        const res = await invoke('play:external', movieId, typeof playerId === 'string' ? { playerId } : {});
+        if (res.subtitleApplied) showToast(tr('toastPlayApplied', { player: res.playerLabel }), 'success', 4200);
+        else if (res.subtitlePath) showToast(tr('toastPlayFallback', { player: res.playerLabel }), 'warn', 6200);
+        else showToast(tr('toastPlayNoSub', { player: res.playerLabel }), 'info', 3600);
+        scheduleRefresh(400);
+      } catch (err) {
+        showToast(tr('playExternalFailedGuide', { err: (err && err.message) || tr('unknownErr') }), 'error', 7000);
+      }
+    });
+  }
+
+  function closePlayerMenu({ focusPicker = false } = {}) {
+    if (!state.playerMenuOpen && !state.playerMenuPos) return;
+    state.playerMenuOpen = false; state.playerMenuPos = null;
+    renderModals({ keepScroll: true });
+    if (focusPicker) {
+      const pk = document.querySelector('[data-action="player-picker"]');
+      if (pk && typeof pk.focus === 'function') pk.focus();
+    }
+  }
+
   const modalActions = {
     'close-detail': () => closeDetail(),
     'close-series': () => closeSeriesModal(),
     'close-rematch': () => closeRematch(),
     'close-preview': () => closePreview(),
     'toggle-intro': () => { state.detailExpanded = !state.detailExpanded; renderModals({ keepScroll: true }); },
+    'toggle-info': () => { state.detailInfoOpen = !state.detailInfoOpen; renderModals({ keepScroll: true }); },
+    'player-picker': (btn) => {
+      if (state.playerMenuOpen) { closePlayerMenu({ focusPicker: true }); return; }
+      const rect = btn.getBoundingClientRect();
+      const count = playerMenuEntries().list.length;
+      const menuW = 252;
+      const menuH = Math.min(window.innerHeight - 20, 24 + count * 40);
+      let left = rect.left;
+      if (left + menuW > window.innerWidth - 10) left = window.innerWidth - menuW - 10;
+      let top = rect.bottom + 8;
+      if (top + menuH > window.innerHeight - 10) top = Math.max(10, rect.top - menuH - 8);
+      state.playerMenuPos = { left, top };
+      state.playerMenuOpen = true;
+      renderModals({ keepScroll: true });
+      const first = document.querySelector('#player-menu .player-menu-item.selected') || document.querySelector('#player-menu .player-menu-item');
+      if (first && typeof first.focus === 'function') first.focus();
+    },
+    'player-pick': async (btn) => {
+      if (!state.detailMovie) return;
+      const movieId = state.detailMovie.id;
+      const playerId = normPlayerIdClient(btn && btn.dataset ? btn.dataset.playerId : '');
+      state.playerMenuOpen = false; state.playerMenuPos = null;
+      try {
+        const cfg = await invoke('config:update', { externalPlayerId: playerId });
+        if (cfg) state.config = cfg;
+      } catch (err) {
+        showToast((err && err.message) || tr('opFailed'), 'error', 4200);
+      }
+      renderModals({ keepScroll: true });
+      await playExternalFlow(btn, movieId, playerId);
+    },
     'open-folder': async () => { if (!state.detailMovie) return; await invoke('shell:showItemInFolder', state.detailMovie.id); },
+    'copy-path': async () => {
+      const p = state.detailMovie && state.detailMovie.path;
+      if (!p) return;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(p);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = p;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        showToast(tr('detailPathCopied'), 'success', 2400);
+      } catch (_) {
+        showToast(tr('detailPathCopyFail'), 'error', 3600);
+      }
+    },
     'open-subhd': async () => openSubhd(),
     'subhd': async () => openSubhd(),
     'open-douban': async () => {
@@ -3385,17 +4362,9 @@
     },
     'play-external': async (btn) => {
       if (!state.detailMovie) return;
-      await withBtnBusy(btn, async () => {
-        try {
-          const res = await invoke('play:external', state.detailMovie.id);
-          if (res.subtitleApplied) showToast(tr('toastPlayApplied', { player: res.playerLabel }), 'success', 4200);
-          else if (res.subtitlePath) showToast(tr('toastPlayFallback', { player: res.playerLabel }), 'warn', 6200);
-          else showToast(tr('toastPlayNoSub', { player: res.playerLabel }), 'info', 3600);
-          scheduleRefresh(400);
-        } catch (err) {
-          showToast(tr('playExternalFailedGuide', { err: (err && err.message) || tr('unknownErr') }), 'error', 7000);
-        }
-      });
+      const movieId = state.detailMovie.id;
+      if (state.playerMenuOpen) closePlayerMenu();
+      await playExternalFlow(btn, movieId, undefined);
     },
     'open-preview': async () => { if (state.detailMovie) await openPreview(state.detailMovie.id); },
     'series-rematch': async (btn) => {
@@ -3767,38 +4736,61 @@
     }));
     const verBtn = $('#version-label');
     if (verBtn) verBtn.addEventListener('click', () => { openWhatsNew({ fromStartup: false }); });
+    const collapseBtn = $('#btn-sidebar-collapse');
+    if (collapseBtn) collapseBtn.addEventListener('click', () => { setSidebarCollapsed(!state.sidebarCollapsed); });
 
-    // Library action buttons (deduplicated: sidebar CTA + topbar actions + More menu)
+    // Library action buttons (topbar icon toolbar)
     const bindBtn = (sel, fn) => { const el = $(sel); if (el) el.addEventListener('click', (e) => fn(e.currentTarget)); };
-    bindBtn('#btn-scan', onScanButton);
-    bindBtn('#btn-top-scan', onScanButton);
     bindBtn('#btn-scrape', onScrapeButton);
-    bindBtn('#btn-top-scrape', onScrapeButton);
-    bindBtn('#btn-align-all', onAlignButton);
     bindBtn('#btn-top-align', onAlignButton);
     bindBtn('#btn-pipeline', onPipelineButton);
-    bindBtn('#btn-top-pipeline', onPipelineButton);
 
-    const setTopMoreOpen = (open) => {
-      state.topMoreOpen = Boolean(open);
-      const menu = $('#top-more-menu');
-      const btn = $('#btn-top-more');
-      if (menu) menu.classList.toggle('hidden', !state.topMoreOpen);
-      if (btn) btn.setAttribute('aria-expanded', state.topMoreOpen ? 'true' : 'false');
-    };
-    const topMoreBtn = $('#btn-top-more');
-    if (topMoreBtn) {
-      topMoreBtn.addEventListener('click', (e) => {
+    // Floating + FAB menu & progress pill
+    const fabBtn = $('#btn-fab');
+    if (fabBtn) {
+      fabBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        setTopMoreOpen(!state.topMoreOpen);
+        setFabMenuOpen(!state.fabMenuOpen);
+      });
+    }
+    const fabMenu = $('#fab-menu');
+    if (fabMenu) {
+      fabMenu.addEventListener('click', async (e) => {
+        const item = e.target.closest('[data-fab-action]');
+        if (!item) return;
+        const act = item.dataset.fabAction;
+        setFabMenuOpen(false);
+        if (act === 'add-folder') {
+          await addFolderFlow(item);
+        } else if (act === 'scan-new') {
+          await onScanButton(item);
+        } else if (act === 'scan-full') {
+          if (pipelineBusy()) return;
+          if (state.jobs.scan.status === 'running') { showToast(tr('toastScanRunning'), 'info'); return; }
+          await withBtnBusy(item, async () => { await startScan(null, { scanMode: 'full', force: true }); });
+        }
       });
     }
     document.addEventListener('click', (e) => {
-      if (!state.topMoreOpen) return;
-      const wrap = $('#top-more-wrap');
+      if (!state.fabMenuOpen) return;
+      const wrap = $('#fab-wrap');
       if (wrap && wrap.contains(e.target)) return;
-      setTopMoreOpen(false);
+      setFabMenuOpen(false);
     });
+    const fabBadge = $('#fab-task-badge');
+    if (fabBadge) {
+      fabBadge.addEventListener('click', () => {
+        const entries = activeDockEntries();
+        if (!entries.length) return;
+        clearDockTimers();
+        state.dockBadgeFading = false;
+        state.dockMode = state.dockMode === 'expanded' ? 'badge' : 'expanded';
+        renderQueueDock();
+        if (state.dockMode === 'badge' && !entries.some(([, j]) => j.status === 'running' || j.status === 'paused')) {
+          scheduleDockAutoCollapse();
+        }
+      });
+    }
 
     const modeSel = $('#pipeline-mode-select');
     if (modeSel) modeSel.addEventListener('change', async () => {
@@ -3812,11 +4804,9 @@
         showToast((err && err.message) || tr('toastModeFail'), 'error', 5200);
         renderSidebar();
       }
-      setTopMoreOpen(false);
     });
-    const clearSide = $('#btn-clear-library'); if (clearSide) clearSide.addEventListener('click', () => openClearConfirm());
     const clearTop = $('#btn-top-clear');
-    if (clearTop) clearTop.addEventListener('click', () => { setTopMoreOpen(false); openClearConfirm(); });
+    if (clearTop) clearTop.addEventListener('click', () => { setFabMenuOpen(false); openClearConfirm(); });
     const aiSearchBtn = $('#btn-ai-search');
     if (aiSearchBtn) aiSearchBtn.addEventListener('click', () => { if (state.aiSemantic) clearAiSemantic({ clearInput: true }); else runAiSemanticSearch(); });
 
@@ -3881,6 +4871,11 @@
       else if (key === 'query') { state.query = ''; search.value = ''; clearBtn.classList.add('hidden'); }
       renderTabs(); renderFilterOptions(); renderGrid();
     });
+    const overflowStatusSel = $('#filter-status-overflow');
+    if (overflowStatusSel) overflowStatusSel.addEventListener('change', (e) => {
+      state.statusFilter = e.target.value || 'all';
+      renderTabs(); renderGrid();
+    });
     const sublangSel = $('#filter-sublang');
     if (sublangSel) sublangSel.addEventListener('change', (e) => { state.sublangFilter = e.target.value; renderGrid(); });
     $('#filter-genre').addEventListener('change', (e) => { state.genre = e.target.value; renderGrid(); });
@@ -3905,6 +4900,41 @@
       else openDetail(card.dataset.id);
     });
 
+    // View mode toggle (3D shelf ⇄ poster grid)
+    const viewToggleBtn = $('#btn-view-toggle');
+    if (viewToggleBtn) viewToggleBtn.addEventListener('click', () => { toggleLibraryViewMode(); });
+
+    // 3D shelf stage: inertial wheel, pointer drag, keyboard focus, hover spring
+    const shelfStageEl = $('#shelf-stage');
+    if (shelfStageEl) {
+      shelfStageEl.addEventListener('wheel', onShelfWheel, { passive: false });
+      shelfStageEl.addEventListener('pointerdown', onShelfPointerDown);
+      shelfStageEl.addEventListener('pointermove', onShelfPointerMove);
+      shelfStageEl.addEventListener('pointerup', onShelfPointerUp);
+      shelfStageEl.addEventListener('pointercancel', onShelfPointerUp);
+      shelfStageEl.addEventListener('keydown', onShelfKeydown);
+      shelfStageEl.addEventListener('click', onShelfClick);
+      shelfStageEl.addEventListener('mouseover', onShelfMouseOver);
+      shelfStageEl.addEventListener('mouseout', onShelfMouseOut);
+      shelfStageEl.addEventListener('dragstart', (e) => e.preventDefault());
+      shelfStageEl.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'IMG') e.target.classList.add('loaded'); }, true);
+      shelfStageEl.addEventListener('error', (e) => { if (e.target && e.target.tagName === 'IMG') e.target.classList.add('broken'); }, true);
+      shelfStageEl.addEventListener('focus', () => { if (shelf && shelf.active && shelf.track) updateShelfFocus(); });
+      if (typeof ResizeObserver === 'function') {
+        const ro = new ResizeObserver(() => { if (shelf && shelf.active) shelfRelayout(); });
+        ro.observe(shelfStageEl);
+      }
+    }
+    window.addEventListener('resize', () => { if (shelf && shelf.active && shelfModeOn()) shelfRelayout(); });
+    if (window.matchMedia) {
+      try {
+        const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        const onMq = () => { if (shelf && shelf.entries.length) renderShelf(shelf.entries); };
+        if (mq.addEventListener) mq.addEventListener('change', onMq);
+        else if (mq.addListener) mq.addListener(onMq);
+      } catch (_) { /* ignore */ }
+    }
+
     // Empty-state actions
     $('#empty-state').addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-empty-action]'); if (!btn) return;
@@ -3922,6 +4952,16 @@
 
     // Queue dock
     $('#queue-dock').addEventListener('click', async (e) => {
+      if (e.target.closest('[data-q-collapse]')) {
+        state.dockMode = 'badge';
+        state.dockBadgeFading = false;
+        renderQueueDock();
+        const entries = activeDockEntries();
+        if (entries.length && !entries.some(([, j]) => j.status === 'running' || j.status === 'paused')) {
+          scheduleDockAutoCollapse();
+        }
+        return;
+      }
       const btn = e.target.closest('[data-q-action]'); if (!btn) return;
       await jobAction(btn.dataset.job, btn.dataset.qAction);
     });
@@ -3946,16 +4986,26 @@
         await withBtnBusy(btn, async () => {
           const picked = await invoke('dialog:pickPlayer');
           if (!picked) return;
-          const cfg = await invoke('config:update', { externalPlayerPath: picked });
+          const cfg = await invoke('config:update', { externalPlayerPath: picked, externalPlayerId: 'custom' });
           if (cfg) state.config = cfg;
           renderSettings();
           showToast(tr('setPlayerSaved', { path: picked }), 'success', 4200);
         });
+      } else if (act === 'pick-player-option') {
+        const pid = normPlayerIdClient(btn.dataset.playerId);
+        try {
+          const cfg = await invoke('config:update', { externalPlayerId: pid });
+          if (cfg) state.config = cfg;
+          renderSettings();
+          showToast(pid ? tr('setPlayerSelectedToast', { player: playerDisplayName(pid) }) : tr('setPlayerResetDone'), pid ? 'success' : 'info', 2600);
+        } catch (err) {
+          showToast((err && err.message) || tr('opFailed'), 'error', 4200);
+        }
       } else if (act === 'save-player') {
         await withBtnBusy(btn, async () => {
           const input = $('#external-player-input');
           const val = input ? input.value.trim() : '';
-          const cfg = await invoke('config:update', { externalPlayerPath: val });
+          const cfg = await invoke('config:update', val ? { externalPlayerPath: val, externalPlayerId: 'custom' } : { externalPlayerPath: '' });
           if (cfg) state.config = cfg;
           renderSettings();
           showToast(val ? tr('setPlayerSaved', { path: val }) : tr('setPlayerResetDone'), 'success', 4200);
@@ -4253,6 +5303,11 @@
     // Modal root: backdrop click, buttons, rematch input
     const modalRoot = $('#modal-root');
     modalRoot.addEventListener('mousedown', (e) => {
+      if (state.playerMenuOpen) {
+        // 播放器菜单打开时，点击菜单外只关闭菜单（首次点击不关闭详情页）；再次点击 ▾ 交给 click 处理切换关闭
+        if (!(e.target.closest && (e.target.closest('.player-menu') || e.target.closest('[data-action="player-picker"]')))) closePlayerMenu();
+        return;
+      }
       if (!e.target.classList.contains('modal-backdrop')) return;
       const which = e.target.dataset.modal;
       if (which === 'whatsnew') closeWhatsNew({ acknowledge: true });
@@ -4296,7 +5351,24 @@
         const rm = state.rematch; if (!rm) return;
         rm.query = e.target.value;
         doRematchSearch();
+        return;
       }
+      if (state.playerMenuOpen && e.target && e.target.closest && e.target.closest('#player-menu')) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const items = $$('.player-menu-item', $('#player-menu'));
+          if (!items.length) return;
+          const idx = items.indexOf(document.activeElement);
+          const next = e.key === 'ArrowDown' ? (idx + 1) % items.length : (idx - 1 + items.length) % items.length;
+          if (items[next]) items[next].focus();
+        }
+      }
+    });
+    // 点击弹窗外区域关闭播放器菜单
+    document.addEventListener('mousedown', (e) => {
+      if (!state.playerMenuOpen) return;
+      if (e.target && e.target.closest && (e.target.closest('.player-menu') || e.target.closest('#modal-root'))) return;
+      closePlayerMenu();
     });
     modalRoot.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-action]');
@@ -4313,7 +5385,8 @@
     // Global keys
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        if (state.topMoreOpen) { setTopMoreOpen(false); return; }
+        if (state.fabMenuOpen) { setFabMenuOpen(false); return; }
+        if (state.playerMenuOpen) { closePlayerMenu({ focusPicker: true }); return; }
         if (state.whatsNew) { closeWhatsNew({ acknowledge: true }); return; }
         if (state.clearConfirm) { closeClearConfirm(); return; }
         if (state.rematch) { closeRematch(); return; }
@@ -4321,11 +5394,19 @@
         if (state.detailId) { closeDetail(); return; }
         if (state.seriesKey) { closeSeriesModal(); return; }
       }
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F') && !e.shiftKey) {
+      const mod = e.metaKey || e.ctrlKey;
+      const modalOpen = Boolean(state.whatsNew || state.clearConfirm || state.rematch || state.preview || state.detailId || state.seriesKey);
+      if (mod && !e.shiftKey && (e.key === 'f' || e.key === 'F')) {
         if (state.view === 'library' && !state.preview && !state.rematch) {
           e.preventDefault();
           const s = $('#search-input'); if (s) { s.focus(); s.select(); }
         }
+      } else if (mod && e.shiftKey && state.view === 'library' && !modalOpen) {
+        const k = String(e.key || '').toLowerCase();
+        if (k === 'm') { e.preventDefault(); const b = $('#btn-scrape'); if (b && !b.disabled) b.click(); }
+        else if (k === 's') { e.preventDefault(); const b = $('#btn-top-align'); if (b && !b.disabled) b.click(); }
+        else if (k === 'r') { e.preventDefault(); const b = $('#btn-pipeline'); if (b && !b.disabled) b.click(); }
+        else if (k === 'f') { e.preventDefault(); const b = $('#btn-toggle-filters'); if (b) b.click(); }
       }
     });
   }
@@ -4375,6 +5456,7 @@
       } else if (type === 'library:updated') scheduleRefresh(300);
       else if (type === 'config:updated') {
         state.config = payload;
+        applyLibraryViewMode(payload && payload.libraryViewMode === 'grid' ? 'grid' : 'shelf');
         applyStaticI18n();
         renderSidebar(); renderFilterOptions(); renderSettings(); renderGrid();
       }
@@ -4386,6 +5468,7 @@
         invoke('updater:getState').catch(() => null),
       ]);
       state.config = config;
+      applyLibraryViewMode(config && config.libraryViewMode === 'grid' ? 'grid' : 'shelf');
       state.movies = Array.isArray(movies) ? movies : [];
       state.info = info || null;
       state.updater = updaterState || null;
@@ -4393,11 +5476,14 @@
         const j = jobs && jobs[t];
         state.jobs[t] = j && (j.status === 'running' || j.status === 'paused') ? j : { status: 'idle' };
       }
+      if (activeDockEntries().length) state.dockMode = 'expanded';
       state.doubanBlockedUntil = (jobs && jobs.doubanBlockedUntil) || 0;
       const liveScan = state.jobs.scan.status !== 'idle' && state.jobs.scan.movieDirNotice
         ? state.jobs.scan
         : (state.jobs.pipeline && state.jobs.pipeline.scan && state.jobs.pipeline.scan.movieDirNotice ? state.jobs.pipeline.scan : null);
       if (liveScan) setScanNotice(liveScan);
+      applySidebarCollapsed();
+      switchView(state.view || 'library');
       renderAll();
       if (updaterState) applyUpdaterState(updaterState, { notify: true });
       refreshAiState(true);

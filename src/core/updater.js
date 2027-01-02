@@ -423,6 +423,7 @@ async function fetchWithTimeout(fetchImpl, url, { headers = {}, timeoutMs = META
   try {
     return await fetchImpl(url, { method: 'GET', headers, redirect: 'follow', signal: ctrl.signal });
   } catch (err) {
+    if (signal) signal.removeEventListener('abort', onParentAbort);
     if (ctrl.signal.aborted) {
       const reason = ctrl.signal.reason;
       if (signal && signal.aborted) {
@@ -436,7 +437,8 @@ async function fetchWithTimeout(fetchImpl, url, { headers = {}, timeoutMs = META
     throw new Error(`网络请求失败${cause}：${err && err.message ? err.message : String(err)}`);
   } finally {
     clearTimeout(timer);
-    if (signal) signal.removeEventListener('abort', onParentAbort);
+    // Keep onParentAbort attached on success so cancelling or stalling while
+    // streaming res.body also aborts the underlying fetch/Electron net.fetch request.
   }
 }
 
@@ -857,20 +859,28 @@ class AppUpdater {
 
           if (res.body && typeof res.body.getReader === 'function') {
             const reader = res.body.getReader();
-            resetStall();
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (abortCtrl.signal.aborted) {
-                try { await reader.cancel(); } catch (_) { /* ignore */ }
-                throw abortCtrl.signal.reason || new Error('已取消下载');
-              }
+            const onStreamAbort = () => {
+              try { Promise.resolve(reader.cancel()).catch(() => {}); } catch (_) { /* ignore */ }
+            };
+            abortCtrl.signal.addEventListener('abort', onStreamAbort, { once: true });
+            try {
               resetStall();
-              const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
-              receivedBytes += buf.length;
-              hash.update(buf);
-              await writeChunk(buf);
-              emitProgress(false);
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (abortCtrl.signal.aborted) {
+                  try { await reader.cancel(); } catch (_) { /* ignore */ }
+                  throw abortCtrl.signal.reason || new Error('已取消下载');
+                }
+                resetStall();
+                const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+                receivedBytes += buf.length;
+                hash.update(buf);
+                await writeChunk(buf);
+                emitProgress(false);
+              }
+            } finally {
+              abortCtrl.signal.removeEventListener('abort', onStreamAbort);
             }
           } else {
             const ab = await res.arrayBuffer();
@@ -937,10 +947,12 @@ class AppUpdater {
           }
           try { await fsp.unlink(partPath); } catch (_) { /* ignore */ }
 
+          const userCancelSignal = !abortCtrl.signal.aborted
+            || !abortCtrl.signal.reason
+            || abortCtrl.signal.reason.code === 'USER_CANCEL';
           const cancelled = Boolean(
-            (err && err.code === 'ABORT_ERR')
-            || (err && err.name === 'AbortError')
-            || (abortCtrl.signal.aborted && (!abortCtrl.signal.reason || abortCtrl.signal.reason.code === 'USER_CANCEL'))
+            (abortCtrl.signal.aborted && (!abortCtrl.signal.reason || abortCtrl.signal.reason.code === 'USER_CANCEL'))
+            || (((err && err.code === 'ABORT_ERR') || (err && err.name === 'AbortError')) && userCancelSignal)
           );
           if (cancelled) {
             return this._setState({
@@ -952,14 +964,17 @@ class AppUpdater {
               error: null,
             });
           }
-          const msg = (err && err.message) || String(err);
+          const finalErr = (abortCtrl.signal.aborted && abortCtrl.signal.reason instanceof Error && abortCtrl.signal.reason.code !== 'USER_CANCEL')
+            ? abortCtrl.signal.reason
+            : err;
+          const msg = (finalErr && finalErr.message) || String(finalErr);
           this._setState({
             status: 'error',
             downloadedPath: null,
             speedBps: 0,
             error: msg,
           });
-          throw err;
+          throw finalErr;
         }
       } finally {
         this._downloadAbort = null;

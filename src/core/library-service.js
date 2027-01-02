@@ -100,6 +100,19 @@ function normAlignMode(mode) {
     : 'standard';
 }
 
+const LIBRARY_VIEW_MODES = ['shelf', 'grid'];
+function normLibraryViewMode(mode) {
+  return mode === 'grid' ? 'grid' : 'shelf';
+}
+
+// Only safe player ids (e.g. iina, vlc, mpv, potplayer, mpc-hc, movist-pro, default, custom) are persisted.
+function normExternalPlayerId(v) {
+  if (typeof v !== 'string') return '';
+  const s = v.trim().toLowerCase();
+  if (!s || s.length > 40) return '';
+  return /^[a-z0-9][a-z0-9_-]*$/.test(s) ? s : '';
+}
+
 function pathUnder(p, rootDir) {
   const norm = (x) => (process.platform === 'win32' ? String(x).toLowerCase() : String(x));
   const pn = norm(p);
@@ -178,6 +191,8 @@ class LibraryService {
       opaqueMaskMode: false,
       autoAiTranslateFallback: false,
       externalPlayerPath: '',
+      externalPlayerId: '',
+      libraryViewMode: 'shelf',
       lastSeenWhatsNewVersion: '',
       alwaysShowWhatsNew: false,
       ai: normalizeAiConfig(null),
@@ -237,6 +252,8 @@ class LibraryService {
         opaqueMaskMode: Boolean(cfg.opaqueMaskMode),
         autoAiTranslateFallback: Boolean(cfg.autoAiTranslateFallback),
         externalPlayerPath: typeof cfg.externalPlayerPath === 'string' ? cfg.externalPlayerPath.trim() : '',
+        externalPlayerId: normExternalPlayerId(cfg.externalPlayerId),
+        libraryViewMode: normLibraryViewMode(cfg.libraryViewMode),
         lastSeenWhatsNewVersion: typeof cfg.lastSeenWhatsNewVersion === 'string' ? cfg.lastSeenWhatsNewVersion.trim() : '',
         alwaysShowWhatsNew: Boolean(cfg.alwaysShowWhatsNew),
         ai: normalizeAiConfig(cfg.ai),
@@ -396,7 +413,7 @@ class LibraryService {
   }
 
   _publicConfig() {
-    let version = '1.3.0';
+    let version = '1.4.0';
     try { version = require('../../package.json').version; } catch (_) { /* ignore */ }
     const sanitizeCatalog = (list) => list.map(({ id, name, requiresKey, regions, attribution }) => ({
       id, name, requiresKey: Boolean(requiresKey), regions: regions || [], attribution: attribution || null,
@@ -429,6 +446,8 @@ class LibraryService {
       opaqueMaskMode: Boolean(this.config.opaqueMaskMode),
       autoAiTranslateFallback: Boolean(this.config.autoAiTranslateFallback),
       externalPlayerPath: this.config.externalPlayerPath || '',
+      externalPlayerId: normExternalPlayerId(this.config.externalPlayerId),
+      libraryViewMode: normLibraryViewMode(this.config.libraryViewMode),
       detectedPlayers: detectPlayers(this.platform, {
         env: this._options.env || process.env,
         home: this._options.home,
@@ -506,7 +525,8 @@ class LibraryService {
     uiLang = undefined, metaLang = undefined, subtitleLang = undefined,
     regionPreset = undefined, providers = undefined,
     opaqueMaskMode = undefined, autoAiTranslateFallback = undefined,
-    externalPlayerPath = undefined, clearExternalPlayerPath = false,
+    externalPlayerPath = undefined, clearExternalPlayerPath = false, externalPlayerId = undefined,
+    libraryViewMode = undefined,
     lastSeenWhatsNewVersion = undefined, alwaysShowWhatsNew = undefined,
   } = {}) {
     if (!clearExternalPlayerPath && typeof externalPlayerPath === 'string') {
@@ -574,6 +594,16 @@ class LibraryService {
       this.config.externalPlayerPath = '';
     } else if (typeof externalPlayerPath === 'string') {
       this.config.externalPlayerPath = externalPlayerPath.trim();
+    }
+    if (externalPlayerId !== undefined && externalPlayerId !== null) {
+      this.config.externalPlayerId = normExternalPlayerId(externalPlayerId);
+    }
+    // A 'custom' preference is meaningless without a custom path — fall back to auto order.
+    if (this.config.externalPlayerId === 'custom' && !this.config.externalPlayerPath) {
+      this.config.externalPlayerId = '';
+    }
+    if (libraryViewMode !== undefined && libraryViewMode !== null && libraryViewMode !== '') {
+      this.config.libraryViewMode = normLibraryViewMode(libraryViewMode);
     }
     if (typeof lastSeenWhatsNewVersion === 'string') {
       this.config.lastSeenWhatsNewVersion = lastSeenWhatsNewVersion.trim();
@@ -3830,14 +3860,16 @@ class LibraryService {
 
   // ---------------------------------------------------------------- playback
 
-  async launchExternalPlayer(movieId, { openPathFallback = null } = {}) {
+  async launchExternalPlayer(movieId, { openPathFallback = null, playerId = undefined } = {}) {
     const movie = this.getMovie(movieId);
     const sub = this._ensureSub(movie);
     const subPath = sub.activePath && fs.existsSync(sub.activePath) ? sub.activePath : null;
+    const preferredPlayerId = normExternalPlayerId(playerId || this.config.externalPlayerId || '');
     const info = await launchPlayer({
       videoPath: movie.path,
       subtitlePath: subPath,
       customPlayerPath: this.config.externalPlayerPath || '',
+      preferredPlayerId,
       platform: this.platform,
       env: this._options.env || process.env,
       home: this._options.home,

@@ -803,6 +803,7 @@ async function launchPlayer({
   videoPath,
   subtitlePath = null,
   customPlayerPath = '',
+  preferredPlayerId = '',
   platform = process.platform,
   env = process.env,
   home = os.homedir(),
@@ -819,7 +820,20 @@ async function launchPlayer({
   const errors = [];
   if (customMissing) errors.push(`自定义播放器路径不存在：${trimmedCustom}`);
 
-  for (const chosen of players) {
+  // Preferred player goes first. If it is not detected (or is 'default' without a shell fallback),
+  // fall back to the original auto priority order and surface the reason in warnings.
+  const pref = String(preferredPlayerId || '').trim().toLowerCase();
+  let candidates = players;
+  if (pref) {
+    const prefIdx = players.findIndex((p) => p.id === pref);
+    if (prefIdx > 0) {
+      candidates = [players[prefIdx], ...players.slice(0, prefIdx), ...players.slice(prefIdx + 1)];
+    } else if (prefIdx < 0) {
+      errors.push(`首选播放器 ${pref} 未检测到，已按自动顺序尝试`);
+    }
+  }
+
+  for (const chosen of candidates) {
     if (chosen.id === 'default' && typeof openPathFallback === 'function') {
       try {
         const errMsg = await openPathFallback(videoPath);

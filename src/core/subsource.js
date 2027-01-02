@@ -37,7 +37,7 @@ class SubSourceClient {
     return {
       'X-API-Key': this.apiKey,
       Accept: 'application/json',
-      'User-Agent': 'CineVault v1.3.0',
+      'User-Agent': 'CineVault v1.4.0',
     };
   }
 

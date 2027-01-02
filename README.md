@@ -3,6 +3,13 @@
 本地 / 外接硬盘电影库的桌面管家：多级智能扫盘、海报墙、免代理刮削（豆瓣 + IMDb 兜底）、中文字幕自动匹配、音轨-字幕自动对轴、一键全流程与可选的 AI 智能助手。
 基于 **Electron 45.8.2**（纯 JavaScript，无任何 C++ 原生模块），支持 **macOS (Apple Silicon)** 与 **Windows x64**。
 
+## v1.4.0 新特性
+
+- **3D 流光墙海报墙**：全新默认海报视图，黑底单列倾斜 3D 展板依次铺展，底部「书脊」信息条展示评分、片名与字幕状态；滚轮 / 拖动带惯性阻尼滑动，焦点展板自动抬升放大，顶栏一键切回经典海报网格；自动遵循系统「减弱动态效果」回退为静态列表，大片库启用虚拟化挂载保持流畅。
+- **极简意象化界面与详情页减字重构**：可折叠极简左栏、纯图标顶栏与右下角固定「+」悬浮球（含自动收起的任务进度队列）；影院风模糊背景详情页默认仅保留核心信息行与纯图标操作按钮，剧情简介、技术参数与高级操作分别收入 `ⓘ` 信息浮层与「更多 ▾」菜单。
+- **外部播放器菜单化选择**：详情页主播放按钮升级为「▶ + ▾」分裂按钮，点击 `▾` 直接展开已探测播放器列表并切换首选且自动记住；设置页新增本机播放器单选卡片（自动选择 / 系统默认 / 自定义路径），首选播放器缺失时自动回退默认探测顺序并给出提示。
+- **应用内更新器系统代理修复**：更新检查与下载改用 Electron `net.fetch` 网络栈，自动遵循 macOS / Windows 系统代理、PAC 与 VPN；流式下载加固超时、取消与异常状态判定，不再把停滞超时误判为用户取消。
+
 ## v1.3.0 新特性
 
 - **界面全面去重减负**：移除侧栏/顶栏重复操作按钮与冗余统计条，整合「更多 ▾」菜单、可折叠次级筛选抽屉与详情页高级诊断折叠区，优化弹窗与提示层次。
@@ -104,7 +111,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
 ## 自动化测试
 
 ```bash
-node tests/run-all.js          # 离线 7 个套件：filename / subtitle-codec / cid / audio-align / ai / service / updater
+node tests/run-all.js          # 离线 8 个套件：filename / subtitle-codec / cid / audio-align / ai / service / updater / v12-features
 node tests/run-all.js --live   # 追加 live-network（真实 IMDb / 豆瓣 / 迅雷 / 海报 / 字幕下载，必须清代理）
 node tests/smoke-packaged.js   # 打包后 macOS 冒烟（先构建 dist/mac-arm64/CineVault.app；真实启动应用并驱动 UI 全流程含应用内更新）
 ```
@@ -129,8 +136,8 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   CSC_IDENTITY_AUTO_DISCOVERY=false \
   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
   ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ \
-  npm run dist:mac        # dist/CineVault-1.3.0-mac-arm64.dmg（及 .zip）
-npm run dist:win          # dist/CineVault-1.3.0-win-x64.zip 与 CineVault-1.3.0-win-x64-portable.exe
+  npm run dist:mac        # dist/CineVault-1.4.0-mac-arm64.dmg（及 .zip）
+npm run dist:win          # dist/CineVault-1.4.0-win-x64.zip 与 CineVault-1.4.0-win-x64-portable.exe
 npm run checksums         # 扫描 dist/ 当前版本正式产物并生成 dist/SHA256SUMS.txt（发布 Release 时一并上传）
 ```
 

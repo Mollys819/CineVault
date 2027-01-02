@@ -675,43 +675,43 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     t.section("Pillar 5 — What's New Startup Decision, Persistence & Tri-Lingual Notes");
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    t.ok(pkg.version === '1.3.0', 'package.json version bumped to 1.3.0');
+    t.ok(pkg.version === '1.4.0', 'package.json version bumped to 1.4.0');
 
     // shouldShowWhatsNew decision matrix
-    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '', alwaysShowWhatsNew: false }) === true, 'fresh install (empty lastSeen) -> shouldShowWhatsNew=true');
-    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.2.0', alwaysShowWhatsNew: false }) === true, 'upgrade 1.2.0 -> 1.3.0 -> shouldShowWhatsNew=true');
-    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.3.0', alwaysShowWhatsNew: false }) === false, 'already seen 1.3.0 & alwaysShow=false -> shouldShowWhatsNew=false');
-    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.3.0', alwaysShowWhatsNew: true }) === true, 'alwaysShow=true overrides seen version -> shouldShowWhatsNew=true');
-    t.ok(shouldShowWhatsNew('1.3.0', { lastSeenWhatsNewVersion: '1.4.0', alwaysShowWhatsNew: false }) === false, 'newer lastSeen 1.4.0 -> shouldShowWhatsNew=false');
+    t.ok(shouldShowWhatsNew('1.4.0', { lastSeenWhatsNewVersion: '', alwaysShowWhatsNew: false }) === true, 'fresh install (empty lastSeen) -> shouldShowWhatsNew=true');
+    t.ok(shouldShowWhatsNew('1.4.0', { lastSeenWhatsNewVersion: '1.3.0', alwaysShowWhatsNew: false }) === true, 'upgrade 1.3.0 -> 1.4.0 -> shouldShowWhatsNew=true');
+    t.ok(shouldShowWhatsNew('1.4.0', { lastSeenWhatsNewVersion: '1.4.0', alwaysShowWhatsNew: false }) === false, 'already seen 1.4.0 & alwaysShow=false -> shouldShowWhatsNew=false');
+    t.ok(shouldShowWhatsNew('1.4.0', { lastSeenWhatsNewVersion: '1.4.0', alwaysShowWhatsNew: true }) === true, 'alwaysShow=true overrides seen version -> shouldShowWhatsNew=true');
+    t.ok(shouldShowWhatsNew('1.4.0', { lastSeenWhatsNewVersion: '1.5.0', alwaysShowWhatsNew: false }) === false, 'newer lastSeen 1.5.0 -> shouldShowWhatsNew=false');
 
     // Tri-lingual release notes completeness
     for (const loc of ['zh-CN', 'zh-TW', 'en']) {
       const notes = getReleaseNotes(loc);
-      t.ok(Array.isArray(notes) && notes.length >= 4, `release notes (${loc}) include v1.3.0 + history (${notes.length} versions)`);
-      t.ok(notes[0].version === '1.3.0' && notes[0].latest === true, `release notes (${loc}) first entry is v1.3.0`);
-      t.ok(notes[0].headline && notes[0].subtitle && Array.isArray(notes[0].highlights) && notes[0].highlights.length >= 4, `release notes (${loc}) v1.3.0 has headline, subtitle, and >=4 highlight cards`);
+      t.ok(Array.isArray(notes) && notes.length >= 5, `release notes (${loc}) include v1.4.0 + history (${notes.length} versions)`);
+      t.ok(notes[0].version === '1.4.0' && notes[0].latest === true, `release notes (${loc}) first entry is v1.4.0`);
+      t.ok(notes[0].headline && notes[0].subtitle && Array.isArray(notes[0].highlights) && notes[0].highlights.length >= 4, `release notes (${loc}) v1.4.0 has headline, subtitle, and >=4 highlight cards`);
       t.ok(notes[0].highlights.every((h) => h.icon && h.title && h.summary), `release notes (${loc}) all highlight cards have icon/title/summary`);
     }
     const allVersions = RELEASE_NOTES.map((r) => r.version);
-    t.ok(allVersions.includes('1.2.0') && allVersions.includes('1.1.0') && allVersions.includes('1.0.0'), 'collapsible history includes v1.2.0, v1.1.0 and v1.0.0');
-    t.ok(RELEASE_NOTES.filter((r) => r.latest).length === 1 && RELEASE_NOTES[0].version === '1.3.0', 'only v1.3.0 is marked latest: true');
+    t.ok(allVersions.includes('1.3.0') && allVersions.includes('1.2.0') && allVersions.includes('1.1.0') && allVersions.includes('1.0.0'), 'collapsible history includes v1.3.0, v1.2.0, v1.1.0 and v1.0.0');
+    t.ok(RELEASE_NOTES.filter((r) => r.latest).length === 1 && RELEASE_NOTES[0].version === '1.4.0', 'only v1.4.0 is marked latest: true');
 
     // Persistence of lastSeenWhatsNewVersion & alwaysShowWhatsNew across service restart
     const wnDataDir = path.join(tmpRoot, 'data-wn');
     const wnSvc1 = new LibraryService({ dataDir: wnDataDir, ffmpegPath }).init();
     const st1 = wnSvc1.getWhatsNewState('zh-CN');
-    t.ok(st1.version === '1.3.0' && st1.shouldShow === true && st1.lastSeenWhatsNewVersion === '' && st1.alwaysShowWhatsNew === false, 'fresh LibraryService: getWhatsNewState returns shouldShow=true');
+    t.ok(st1.version === '1.4.0' && st1.shouldShow === true && st1.lastSeenWhatsNewVersion === '' && st1.alwaysShowWhatsNew === false, 'fresh LibraryService: getWhatsNewState returns shouldShow=true');
 
     // Restart without acknowledging -> still shouldShow=true
     const wnSvc2 = new LibraryService({ dataDir: wnDataDir, ffmpegPath }).init();
     const st2 = wnSvc2.getWhatsNewState('zh-CN');
     t.ok(st2.shouldShow === true, 'restarting without acknowledging still shows What\'s New on next boot');
 
-    // Acknowledge -> persists lastSeenWhatsNewVersion='1.3.0' -> next boot shouldShow=false
-    wnSvc2.updateSettings({ lastSeenWhatsNewVersion: '1.3.0' });
+    // Acknowledge -> persists lastSeenWhatsNewVersion='1.4.0' -> next boot shouldShow=false
+    wnSvc2.updateSettings({ lastSeenWhatsNewVersion: '1.4.0' });
     const wnSvc3 = new LibraryService({ dataDir: wnDataDir, ffmpegPath }).init();
     const st3 = wnSvc3.getWhatsNewState('en');
-    t.ok(st3.shouldShow === false && st3.lastSeenWhatsNewVersion === '1.3.0' && st3.notes[0].headline.includes('CineVault v1.3.0'), 'acknowledging persists lastSeenWhatsNewVersion=1.3.0 across restarts');
+    t.ok(st3.shouldShow === false && st3.lastSeenWhatsNewVersion === '1.4.0' && st3.notes[0].headline.includes('CineVault v1.4.0'), 'acknowledging persists lastSeenWhatsNewVersion=1.4.0 across restarts');
 
     // Enable alwaysShowWhatsNew -> next boot shouldShow=true
     wnSvc3.updateSettings({ alwaysShowWhatsNew: true });
@@ -743,9 +743,9 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
     // =========================================================================
     t.section('Pillar 6 — UI Deduplication, External Player Fallback, Embedded Chinese Sampling, Preview VTT & TV Series');
 
-    // 6.1 UI deduplication & progressive disclosure invariants
-    t.ok(!indexHtml.includes('id="btn-top-scan"') && !indexHtml.includes('id="btn-top-scrape"') && !indexHtml.includes('id="btn-align-all"') && !indexHtml.includes('id="btn-clear-library"') && !indexHtml.includes('id="stat-row"'), 'renderer/index.html removed all duplicated sidebar/topbar buttons and redundant stat-row');
-    t.ok(indexHtml.includes('id="top-more-wrap"') && indexHtml.includes('id="btn-top-more"') && indexHtml.includes('id="top-more-menu"') && indexHtml.includes('id="btn-toggle-filters"') && indexHtml.includes('id="filter-drawer"'), 'renderer/index.html includes More dropdown and collapsible filter drawer');
+    // 6.1 UI deduplication, minimalist icon toolbar, collapsible sidebar & bottom-right FAB invariants
+    t.ok(!indexHtml.includes('id="btn-top-scan"') && !indexHtml.includes('id="btn-top-scrape"') && !indexHtml.includes('id="btn-align-all"') && !indexHtml.includes('id="btn-clear-library"') && !indexHtml.includes('id="stat-row"') && !indexHtml.includes('id="side-stats"'), 'renderer/index.html removed all duplicated sidebar/topbar buttons, redundant stat-row and side-stats');
+    t.ok(indexHtml.includes('id="btn-sidebar-collapse"') && indexHtml.includes('id="library-topbar"') && indexHtml.includes('id="btn-scrape"') && indexHtml.includes('id="btn-top-align"') && indexHtml.includes('id="btn-pipeline"') && indexHtml.includes('id="btn-toggle-filters"') && indexHtml.includes('id="btn-top-clear"') && indexHtml.includes('id="filter-drawer"') && indexHtml.includes('id="pipeline-mode-select"') && indexHtml.includes('id="fab-wrap"') && indexHtml.includes('id="btn-fab"') && indexHtml.includes('id="fab-menu"') && indexHtml.includes('id="fab-task-badge"'), 'renderer/index.html includes collapsible sidebar, library-only icon toolbar, filter drawer and bottom-right + FAB');
     t.ok(appJs.includes('detail-advanced') && appJs.includes('preview-sub-mode') && appJs.includes('preview-style') && appJs.includes('subtitle:embeddedVtt') && appJs.includes('seriesModalHtml'), 'renderer/app.js wires progressive detail disclosure, preview subtitle toggle/anti-overlap, and TV series modal');
 
     // 6.2 External player custom path & fallback when spawn fails
@@ -1152,11 +1152,129 @@ function createSyntheticMkvWithSubtitles(ffmpegPath, outPath, { enSrtPath, twSrt
       t.ok(Boolean(i18n.DICT['zh-CN'][reqKey] && i18n.DICT['zh-TW'][reqKey] && i18n.DICT.en[reqKey]), `i18n includes new key ${reqKey} in all 3 locales`);
     }
 
+    // 7.5b Static i18n key guard: every literal tr('…') in renderer/app.js and every data-i18n* attribute in
+    // renderer/index.html must resolve in ALL three locales (zh-CN / zh-TW / en) — no raw key may ever leak to UI.
+    const staticI18nIndexHtml = fs.readFileSync(path.join(ROOT, 'renderer', 'index.html'), 'utf8');
+    const staticI18nKeys = new Set();
+    for (const m of appJs.matchAll(/\btr\(\s*'([A-Za-z0-9_]+)'/g)) staticI18nKeys.add(m[1]);
+    for (const m of appJs.matchAll(/\btr\(\s*"([A-Za-z0-9_]+)"/g)) staticI18nKeys.add(m[1]);
+    for (const m of staticI18nIndexHtml.matchAll(/data-i18n(?:-[a-z-]+)?=(?:"([A-Za-z0-9_]+)"|'([A-Za-z0-9_]+)')/g)) staticI18nKeys.add(m[1] || m[2]);
+    const staticI18nMissing = {};
+    for (const lang of ['zh-CN', 'zh-TW', 'en']) {
+      staticI18nMissing[lang] = Array.from(staticI18nKeys).filter((k) => !i18n.DICT[lang] || typeof i18n.DICT[lang][k] !== 'string' || !i18n.DICT[lang][k]).sort();
+    }
+    t.ok(staticI18nKeys.size >= 800 && staticI18nKeys.has('qdAlign') && appJs.includes("align: tr('qdAlign')"), 'static i18n scan extracts the full key set (>=800 keys incl. tr(\'qdAlign\') used by the FAB task badge)', `keys=${staticI18nKeys.size}`);
+    t.ok(staticI18nMissing['zh-CN'].length === 0 && staticI18nMissing['zh-TW'].length === 0 && staticI18nMissing.en.length === 0, 'every tr(...) key in renderer/app.js and data-i18n key in renderer/index.html exists in all 3 locales (0 missing)', JSON.stringify(staticI18nMissing));
+    t.ok(i18n.DICT['zh-CN'].qdAlign === '字幕校准' && i18n.DICT['zh-TW'].qdAlign === '字幕校準' && i18n.DICT.en.qdAlign === 'Aligning Subtitles' && i18n.t('zh-CN', 'fabBadgeRunning', { label: i18n.DICT['zh-CN'].qdAlign, pct: 42 }) === '字幕校准 · 42%', 'qdAlign present in zh-CN / zh-TW / en and renders the align-only FAB badge as 「字幕校准 · 42%」');
+
     const p7StylesCss = fs.readFileSync(path.join(ROOT, 'renderer/styles.css'), 'utf8');
     t.ok(!appJs.includes('function renderStats') && !appJs.includes('renderStats(') && !appJs.includes('#stat-row'), 'renderer/app.js removed dead renderStats and #stat-row listener');
     t.ok(appJs.includes('detailAdvOpen') && appJs.includes("details.detail-advanced"), 'renderer/app.js preserves details.detail-advanced open state across modal redraws');
     t.ok(appJs.includes('previewEmbeddedNote') && appJs.includes('setPlayerAutoBadge') && appJs.includes("p.command || p.path || ''") && appJs.includes('series-rematch') && appJs.includes("invoke('align:startAll'") && appJs.includes('externalSubBad'), 'renderer/app.js includes all UI/UX fixes (preview note, player pill/badge, series rematch, preview fallback)');
-    t.ok(/\.toast-root\s*\{[^}]*top:\s*64px/.test(p7StylesCss) && /body\.is-mac\s+\.toast-root\s*\{[^}]*top:\s*72px/.test(p7StylesCss), 'renderer/styles.css places .toast-root below topbar (64px / 72px on macOS)');
+    t.ok(/\.toast-root\s*\{[^}]*left:\s*50%[^}]*bottom:\s*24px[^}]*z-index:\s*400/.test(p7StylesCss) && /\.modal-backdrop\s*\{[^}]*z-index:\s*500/.test(p7StylesCss) && /\.fab-wrap\s*\{[^}]*z-index:\s*300/.test(p7StylesCss) && /\.queue-dock\s*\{[^}]*z-index:\s*250/.test(p7StylesCss), 'renderer/styles.css places .toast-root at bottom-center (z=400) with strict Modal(500) > Toast(400) > FAB(300) > Dock(250) hierarchy');
+
+    // =========================================================================
+    // PILLAR 8: v1.4 — Icon-first detail page, selectable external player, 3D shelf view
+    // =========================================================================
+    t.section('Pillar 8 — Icon-first Detail Page, Selectable External Player & 3D Shelf View');
+
+    // 8.1 launchPlayer preferred player ordering & fallbacks
+    const p8Exists = (p) => p === dummyVideo || p === dummySub
+      || p === '/Applications/VLC.app/Contents/MacOS/VLC' || p === '/opt/homebrew/bin/mpv';
+    const p8AutoCalls = [];
+    const p8Auto = await launchPlayer({
+      videoPath: dummyVideo, subtitlePath: dummySub, platform: 'darwin', env: {}, home: '/nonexistent-home-p8',
+      existsSync: p8Exists, spawnImpl: (cmd, args) => { p8AutoCalls.push({ cmd, args }); return { unref() {} }; }, verifyMs: 20,
+    });
+    t.ok(p8Auto.player === 'vlc' && p8AutoCalls.length === 1 && p8Auto.fallbackUsed === false, 'launchPlayer default auto order picks first detected player (VLC)', JSON.stringify(p8Auto));
+
+    const p8PrefCalls = [];
+    const p8Pref = await launchPlayer({
+      videoPath: dummyVideo, subtitlePath: dummySub, preferredPlayerId: 'mpv', platform: 'darwin', env: {}, home: '/nonexistent-home-p8',
+      existsSync: p8Exists, spawnImpl: (cmd, args) => { p8PrefCalls.push({ cmd, args }); return { unref() {} }; }, verifyMs: 20,
+    });
+    t.ok(p8Pref.player === 'mpv' && p8PrefCalls.length === 1 && p8PrefCalls[0].cmd === '/opt/homebrew/bin/mpv'
+      && p8PrefCalls[0].args.includes(`--sub-file=${dummySub}`) && p8Pref.subtitleApplied === true && p8Pref.fallbackUsed === false,
+    'launchPlayer preferredPlayerId moves the chosen player (mpv) ahead of the auto order and applies subtitles', JSON.stringify(p8Pref));
+
+    let p8DefaultOpened = null;
+    let p8DefaultSpawned = 0;
+    const p8Default = await launchPlayer({
+      videoPath: dummyVideo, subtitlePath: dummySub, preferredPlayerId: 'default', platform: 'darwin', env: {}, home: '/nonexistent-home-p8',
+      existsSync: p8Exists, spawnImpl: () => { p8DefaultSpawned += 1; return { unref() {} }; },
+      openPathFallback: async (target) => { p8DefaultOpened = target; return ''; }, verifyMs: 20,
+    });
+    t.ok(p8Default.player === 'default' && p8Default.command === 'shell.openPath' && p8DefaultOpened === dummyVideo
+      && p8DefaultSpawned === 0 && p8Default.fallbackUsed === false && p8Default.subtitleApplied === false,
+    'launchPlayer preferredPlayerId="default" opens via shell.openPath first without spawning other players', JSON.stringify(p8Default));
+
+    const p8UnknownCalls = [];
+    const p8Unknown = await launchPlayer({
+      videoPath: dummyVideo, subtitlePath: dummySub, preferredPlayerId: 'potplayer', platform: 'darwin', env: {}, home: '/nonexistent-home-p8',
+      existsSync: p8Exists, spawnImpl: (cmd, args) => { p8UnknownCalls.push({ cmd, args }); return { unref() {} }; }, verifyMs: 20,
+    });
+    t.ok(p8Unknown.player === 'vlc' && p8Unknown.fallbackUsed === true && Array.isArray(p8Unknown.warnings)
+      && p8Unknown.warnings.some((w) => w.includes('potplayer') && w.includes('未检测到')),
+    'launchPlayer falls back to auto order with fallbackUsed + warning when preferred player is not detected', JSON.stringify(p8Unknown));
+
+    // 8.2 Config persistence: externalPlayerId + libraryViewMode
+    const p8DataDir = path.join(tmpRoot, 'data-p8');
+    const p8Svc = new LibraryService({ dataDir: p8DataDir, ffmpegPath, minSizeBytes: 100 }).init();
+    const p8DefaultCfg = p8Svc.getConfig();
+    t.ok(p8DefaultCfg.externalPlayerId === '' && p8DefaultCfg.libraryViewMode === 'shelf', 'config defaults: externalPlayerId="" (auto) and libraryViewMode="shelf"', JSON.stringify({ externalPlayerId: p8DefaultCfg.externalPlayerId, libraryViewMode: p8DefaultCfg.libraryViewMode }));
+    const p8Cfg1 = p8Svc.updateSettings({ externalPlayerId: 'VLC', libraryViewMode: 'grid' });
+    t.ok(p8Cfg1.externalPlayerId === 'vlc' && p8Cfg1.libraryViewMode === 'grid', 'updateSettings persists normalized externalPlayerId=vlc and libraryViewMode=grid', JSON.stringify({ externalPlayerId: p8Cfg1.externalPlayerId, libraryViewMode: p8Cfg1.libraryViewMode }));
+    const p8CfgBad = p8Svc.updateSettings({ externalPlayerId: 'bad/../id', libraryViewMode: 'bogus-mode' });
+    t.ok(p8CfgBad.externalPlayerId === '' && p8CfgBad.libraryViewMode === 'shelf', 'invalid externalPlayerId and unknown libraryViewMode normalize to "" and "shelf"', JSON.stringify({ externalPlayerId: p8CfgBad.externalPlayerId, libraryViewMode: p8CfgBad.libraryViewMode }));
+    const p8CfgCustomNoPath = p8Svc.updateSettings({ externalPlayerId: 'custom' });
+    t.ok(p8CfgCustomNoPath.externalPlayerId === '', 'externalPlayerId "custom" without externalPlayerPath is cleared back to auto');
+    p8Svc.updateSettings({ externalPlayerId: 'mpv', libraryViewMode: 'grid' });
+    const p8SvcReload = new LibraryService({ dataDir: p8DataDir, ffmpegPath, minSizeBytes: 100 }).init();
+    const p8ReloadCfg = p8SvcReload.getConfig();
+    t.ok(p8ReloadCfg.externalPlayerId === 'mpv' && p8ReloadCfg.libraryViewMode === 'grid', 'externalPlayerId and libraryViewMode persist across service reload', JSON.stringify({ externalPlayerId: p8ReloadCfg.externalPlayerId, libraryViewMode: p8ReloadCfg.libraryViewMode }));
+    const p8CfgDefault = p8SvcReload.updateSettings({ externalPlayerId: 'default' });
+    t.ok(p8CfgDefault.externalPlayerId === 'default', 'updateSettings accepts the built-in "default" (system default player) id');
+    const p8CfgAuto = p8SvcReload.updateSettings({ externalPlayerId: '' });
+    t.ok(p8CfgAuto.externalPlayerId === '' && p8CfgAuto.libraryViewMode === 'grid', 'updateSettings({ externalPlayerId: "" }) resets to auto without touching libraryViewMode');
+
+    // 8.3 Static UI wiring checks (icon-first detail, player picker, 3D shelf)
+    const p8IndexHtml = fs.readFileSync(path.join(ROOT, 'renderer/index.html'), 'utf8');
+    const p8AppJs = fs.readFileSync(path.join(ROOT, 'renderer/app.js'), 'utf8');
+    const p8Css = fs.readFileSync(path.join(ROOT, 'renderer/styles.css'), 'utf8');
+    t.ok(p8IndexHtml.includes('id="btn-view-toggle"') && p8IndexHtml.includes('id="shelf-stage"') && p8IndexHtml.includes('vt-ico-grid') && p8IndexHtml.includes('vt-ico-shelf'), 'index.html includes shelf stage container and topbar view-toggle icon button');
+    t.ok(p8AppJs.includes("data-action=\"toggle-info\"") && p8AppJs.includes('id="detail-info-block"') && p8AppJs.includes("data-action=\"player-picker\"") && p8AppJs.includes('id="player-menu"') && p8AppJs.includes("data-action=\"player-pick\"") && p8AppJs.includes('data-settings-action="pick-player-option"') && p8AppJs.includes("invoke('play:external', movieId"), 'renderer/app.js wires info toggle, player picker menu, settings player radio options and play:external playerId launch');
+    t.ok(p8AppJs.includes('function renderShelf') && p8AppJs.includes('function shelfTick') && p8AppJs.includes('function onShelfWheel') && p8AppJs.includes('function shelfTeardown') && p8AppJs.includes('shelf-board') && p8AppJs.includes('prefers-reduced-motion'), 'renderer/app.js implements 3D shelf renderer, rAF inertial scroll, wheel/pointer handlers, reduced-motion and cleanup');
+    t.ok(p8Css.includes('.shelf-stage') && p8Css.includes('.shelf-board') && p8Css.includes('.shelf-spine') && p8Css.includes('.player-menu') && p8Css.includes('.player-option') && p8Css.includes('.btn-play-split') && p8Css.includes('.sub-icon-btn') && p8Css.includes('prefers-reduced-motion'), 'renderer/styles.css includes 3D shelf, player menu, player options and compact detail styles');
+    t.ok(!p8AppJs.includes('pm-sub') && !p8AppJs.includes('po-sub') && !p8AppJs.includes('infoChips') && !p8Css.includes('.pm-sub') && !p8Css.includes('.po-sub') && p8AppJs.includes("title: tr('playerMenuAutoSub')") && p8AppJs.includes("title: tr('setPlayerAutoOptionHint')") && p8AppJs.includes('info-kicker'), 'player menu and settings player options show player names only (no gray id subline; auto hint kept in title) and detail info block keeps genres on row 1 without duplicating country/duration on row 2');
+    for (const reqKey8 of ['detailMoreShort', 'detailInfoTip', 'detailPlayAutoTip', 'detailPlayWithTip', 'playerPickerTip', 'playerMenuAuto', 'playerDefaultLabel', 'setPlayerAutoOption', 'setPlayerCustomLabel', 'viewToggleToGrid', 'viewToggleToShelf', 'shelfAria', 'shelfHelp']) {
+      t.ok(Boolean(i18n.DICT['zh-CN'][reqKey8] && i18n.DICT['zh-TW'][reqKey8] && i18n.DICT.en[reqKey8]), `i18n includes v1.4 key ${reqKey8} in all 3 locales`);
+    }
+
+    // 8.4 3D 流光墙阻尼收敛阈值一致性（回归：步进 0.05 / 停帧 0.08 不一致导致残差死区）
+    const p8EpsMatch = p8AppJs.match(/const SHELF_SNAP_EPS\s*=\s*([0-9.]+)\s*;/);
+    const p8TickMatch = p8AppJs.match(/function shelfTick\(\)\s*\{([\s\S]*?)\n  \}/);
+    const p8TickBody = p8TickMatch ? p8TickMatch[1] : '';
+    const p8Eps = p8EpsMatch ? Number(p8EpsMatch[1]) : NaN;
+    const p8EpsRefs = (p8TickBody.match(/SHELF_SNAP_EPS/g) || []).length;
+    t.ok(p8Eps === 0.08 && Boolean(p8TickBody) && p8EpsRefs >= 3 && !/0\.0[58]/.test(p8TickBody), 'shelfTick shares one SHELF_SNAP_EPS=0.08 constant for step, snap-after-step and stop-frame checks (no literal 0.05/0.08 thresholds)', `eps=${p8Eps} refs=${p8EpsRefs}`);
+    const p8Sim = (target) => {
+      let current = 0; let steps = 0; let zeroAtStop = false;
+      while (steps < 100000) {
+        steps += 1;
+        const diff = target - current;
+        if (Math.abs(diff) > p8Eps) {
+          current += diff * 0.12;
+          if (Math.abs(target - current) <= p8Eps) current = target;
+        } else {
+          current = target;
+        }
+        const moving = Math.abs(target - current) > p8Eps;
+        if (!moving) { zeroAtStop = current === target; break; }
+      }
+      return { steps, zeroAtStop, residual: Math.abs(target - current) };
+    };
+    const p8Sims = [0.01, 0.05, 0.079, 0.081, 0.085, 0.09, 0.091, 0.12, 0.5, 3.3, 120, 388.5].map((v) => ({ target: v, ...p8Sim(v) }));
+    t.ok(p8Sims.every((r) => r.zeroAtStop && r.residual === 0 && r.steps < 200), 'shelf damping converges to exact target (zero residual on stop frame) across the old dead-zone boundary', JSON.stringify(p8Sims.slice(3, 8)));
   } finally {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }

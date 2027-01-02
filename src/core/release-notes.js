@@ -9,9 +9,94 @@ const { compareSemver } = require('./updater');
 
 const RELEASE_NOTES = [
   {
+    version: '1.4.0',
+    date: '2027-01-02',
+    latest: true,
+    locales: {
+      'zh-CN': {
+        headline: 'CineVault v1.4.0 更新内容',
+        subtitle: '3D 流光墙海报墙、极简意象化界面与详情页减字重构、外部播放器菜单化首选，以及应用内更新器系统代理修复。',
+        highlights: [
+          {
+            icon: '🎞️',
+            title: '3D 流光墙海报墙',
+            summary: '全新默认海报视图：黑底单列倾斜 3D 展板依次铺展，底部书脊信息条呈现评分、片名与字幕状态；滚轮 / 拖动带惯性阻尼滑动，焦点展板自动抬升放大，顶栏一键切回经典海报网格；自动遵循系统「减弱动态效果」回退为静态列表，大片库启用虚拟化挂载保持流畅。',
+          },
+          {
+            icon: '✨',
+            title: '极简意象化界面与详情页减字重构',
+            summary: '可折叠极简左栏、纯图标顶栏与右下角固定「+」悬浮球（含自动收起的任务进度队列）；影院风模糊背景详情页默认仅保留核心信息行与纯图标操作按钮，剧情简介、技术参数与高级操作分别收入 ⓘ 信息浮层与「更多 ▾」菜单。',
+          },
+          {
+            icon: '▶️',
+            title: '外部播放器菜单化选择',
+            summary: '详情页主播放按钮升级为「▶ + ▾」分裂按钮：点击 ▾ 直接展开已探测播放器列表并记住首选；设置页新增本机播放器单选卡片（自动选择、系统默认、自定义路径），首选播放器缺失时自动回退到默认探测顺序并给出提示。',
+          },
+          {
+            icon: '🛰️',
+            title: '应用内更新器系统代理修复',
+            summary: '更新检查与下载改用 Electron net.fetch 网络栈，自动遵循 macOS / Windows 系统代理、PAC 脚本与 VPN 配置；流式下载加固超时、取消与异常状态判定，不再把停滞超时误判为用户取消。',
+          },
+        ],
+      },
+      'zh-TW': {
+        headline: 'CineVault v1.4.0 更新內容',
+        subtitle: '3D 流光牆海報牆、極簡意象化介面與詳情頁減字重構、外部播放器選單化首選，以及應用程式內更新器系統代理修正。',
+        highlights: [
+          {
+            icon: '🎞️',
+            title: '3D 流光牆海報牆',
+            summary: '全新預設海報視圖：黑底單列傾斜 3D 展板依序鋪展，底部書脊資訊條呈現評分、片名與字幕狀態；滾輪／拖曳帶慣性阻尼滑動，焦點展板自動抬升放大，頂欄一鍵切回經典海報網格；自動遵循系統「減弱動態效果」回退為靜態清單，大片庫啟用虛擬化掛載保持流暢。',
+          },
+          {
+            icon: '✨',
+            title: '極簡意象化介面與詳情頁減字重構',
+            summary: '可收合極簡左欄、純圖示頂欄與右下角固定「+」懸浮球（含自動收合的工作佇列）；影院風模糊背景詳情頁預設僅保留核心資訊列與純圖示操作按鈕，劇情簡介、技術參數與進階操作分別收納至 ⓘ 資訊浮層與「更多 ▾」選單。',
+          },
+          {
+            icon: '▶️',
+            title: '外部播放器選單化選擇',
+            summary: '詳情頁主播放按鈕升級為「▶ + ▾」分裂按鈕：點擊 ▾ 直接展開已偵測播放器清單並記住首選；設定頁新增本機播放器單選卡片（自動選擇、系統預設、自訂路徑），首選播放器缺失時自動回退至預設偵測順序並提示原因。',
+          },
+          {
+            icon: '🛰️',
+            title: '應用程式內更新器系統代理修正',
+            summary: '更新檢查與下載改用 Electron net.fetch 網路堆疊，自動遵循 macOS／Windows 系統代理、PAC 指令碼與 VPN 設定；串流下載強化逾時、取消與異常狀態判定，不再將停滯逾時誤判為使用者取消。',
+          },
+        ],
+      },
+      en: {
+        headline: "What's New in CineVault v1.4.0",
+        subtitle: '3D Shelf poster wall, minimalist icon-first UI with a decluttered detail page, selectable external player menu, and system-proxy support in the in-app updater.',
+        highlights: [
+          {
+            icon: '🎞️',
+            title: '3D Shelf Poster Wall',
+            summary: 'New default library view: a single column of tilted 3D boards on a black stage with a book-spine strip showing rating, title and subtitle status. Wheel or drag glides with inertial damping and lifts the focused board toward you; one click switches back to the classic poster grid. Honors Reduce Motion with a static fallback and virtualizes mounting for large libraries.',
+          },
+          {
+            icon: '✨',
+            title: 'Minimalist Icon-First UI & Decluttered Detail Page',
+            summary: 'Collapsible slim sidebar, pure-icon top toolbar and a fixed bottom-right “+” FAB with an auto-collapsing task queue. The blurred cinema-style detail page keeps only the core info row and icon buttons by default, folding synopsis, technical specs and advanced actions into the ⓘ popover and the “更多 ▾” (More) menu.',
+          },
+          {
+            icon: '▶️',
+            title: 'External Player Picker Menu',
+            summary: 'The detail-page Play button becomes a “▶ + ▾” split button: ▾ opens the detected players list directly and remembers your preferred player. Settings adds a local player radio-card picker (Auto, System Default, Custom path); if the preferred player is missing, CineVault falls back to the auto order with a clear warning.',
+          },
+          {
+            icon: '🛰️',
+            title: 'System-Proxy Aware In-App Updater',
+            summary: 'Update checks and downloads now use Electron’s net.fetch stack, automatically honoring macOS/Windows system proxies, PAC scripts and VPNs. Streaming downloads harden timeout, cancellation and error-state handling so stalled transfers are no longer mistaken for a user cancel.',
+          },
+        ],
+      },
+    },
+  },
+  {
     version: '1.3.0',
     date: '2026-12-30',
-    latest: true,
+    latest: false,
     locales: {
       'zh-CN': {
         headline: 'CineVault v1.3.0 更新内容',
@@ -273,7 +358,7 @@ function getReleaseNotes(lang = 'zh-CN') {
  * Returns true if:
  *  - alwaysShowWhatsNew === true, OR
  *  - lastSeenWhatsNewVersion is empty / invalid, OR
- *  - compareSemver(currentVersion, lastSeenWhatsNewVersion) > 0 (e.g. 1.2.0 -> 1.3.0).
+ *  - compareSemver(currentVersion, lastSeenWhatsNewVersion) > 0 (e.g. 1.3.0 -> 1.4.0).
  */
 function shouldShowWhatsNew(currentVersionOrOpts, config = {}) {
   let cur;

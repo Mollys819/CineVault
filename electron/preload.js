@@ -19,7 +19,7 @@ const ALLOWED = new Set([
   'ai:getState', 'ai:detectHardware', 'ai:setEnabled', 'ai:setMode', 'ai:setTier', 'ai:updateLocal', 'ai:updateCloud',
   'ai:modelDownloadStart', 'ai:modelDownloadPause', 'ai:modelDownloadCancel', 'ai:installRuntime', 'ai:useOllama', 'ai:pullOllama',
   'ai:testConnection', 'ai:semanticSearch', 'ai:translateMovie', 'ai:guessMovie', 'ai:subtitleCheck',
-  'play:external', 'jobs:getStatus',
+  'play:external', 'jobs:getStatus', 'smoke:externalPlays',
   'updater:getState', 'updater:check', 'updater:download', 'updater:cancel', 'updater:install',
   'shell:openExternal', 'shell:showItemInFolder', 'data:openFolder', 'app:info',
 ]);

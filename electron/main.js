@@ -35,6 +35,9 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'cinevault', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
 ]);
 
+// 仅为打包冒烟服务：设置 CINEVAULT_SMOKE_NO_THROTTLE=1 时关闭窗口后台节流（窗口被遮挡时 rAF 仍持续推进）。
+const smokeNoThrottle = process.env.CINEVAULT_SMOKE_NO_THROTTLE === '1';
+
 let mainWindow = null;
 let service = null;
 let updater = null;
@@ -245,9 +248,28 @@ function registerIpc() {
   handle('ai:translateMovie', (movieId) => service.aiTranslateMovie(movieId));
   handle('ai:guessMovie', (movieId) => service.aiGuessMovie(movieId));
   handle('ai:subtitleCheck', (movieId) => service.aiSubtitleCheck(movieId));
-  handle('play:external', (movieId) => service.launchExternalPlayer(movieId, {
-    openPathFallback: (targetPath) => shell.openPath(targetPath),
-  }));
+  // 仅用于打包冒烟：设置 CINEVAULT_SMOKE_STUB_PLAYER=1 时不真正拉起桌面播放器，只记录 play:external 的入参供断言。
+  const smokeStubPlayer = process.env.CINEVAULT_SMOKE_STUB_PLAYER === '1';
+  const externalPlayCalls = [];
+  handle('play:external', (movieId, opts) => {
+    const playerId = opts && typeof opts === 'object' && opts.playerId !== undefined ? opts.playerId : null;
+    if (smokeStubPlayer) {
+      const movie = service.getMovie(movieId);
+      const configured = service.getConfig().externalPlayerId || '';
+      externalPlayCalls.push({ movieId, playerId, configuredPlayerId: configured, hasPath: Boolean(movie && movie.path), at: Date.now() });
+      return {
+        stubbed: true, movieId, playerId, configuredPlayerId: configured,
+        player: playerId || 'auto', playerLabel: playerId || 'auto',
+        subtitleApplied: false, subtitlePath: null, fallbackUsed: false, warnings: [],
+      };
+    }
+    return service.launchExternalPlayer(movieId, {
+      openPathFallback: (targetPath) => shell.openPath(targetPath),
+      playerId: opts && typeof opts === 'object' ? opts.playerId : undefined,
+    });
+  });
+  // 生产环境默认不注册该通道；仅打包冒烟（CINEVAULT_SMOKE_STUB_PLAYER=1）时暴露记录只读结果。
+  if (smokeStubPlayer) handle('smoke:externalPlays', () => externalPlayCalls);
   handle('jobs:getStatus', () => service.getJobsStatus());
   handle('updater:getState', () => updater.getState());
   handle('updater:check', (opts) => updater.checkForUpdates(opts || {}));
@@ -363,6 +385,7 @@ function createWindow() {
       sandbox: true,
       spellcheck: false,
       webSecurity: true,
+      backgroundThrottling: !smokeNoThrottle,
     },
   });
   mainWindow.once('ready-to-show', () => { try { mainWindow.show(); } catch (_) { /* ignore */ } });
@@ -437,6 +460,12 @@ if (!gotLock) {
       app.quit();
       return;
     }
+    // Use Chromium's network stack (net.fetch) so in-app update checks and downloads
+    // automatically respect macOS/Windows system proxies, PAC scripts, and VPNs.
+    const updaterFetch = (net && typeof net.fetch === 'function')
+      ? (url, init) => net.fetch(url, init)
+      : (...args) => globalThis.fetch(...args);
+
     updater = new AppUpdater({
       currentVersion: app.getVersion(),
       dataDir: DATA_DIR,
@@ -446,6 +475,7 @@ if (!gotLock) {
       arch: process.arch,
       updateUrl: process.env.CINEVAULT_UPDATE_URL || undefined,
       getMirror: () => (service && service.config ? service.config.updateMirror : ''),
+      fetchImpl: updaterFetch,
       emit: (st) => emitEvent('updater:state', st),
       quitAppFn: () => app.quit(),
     });

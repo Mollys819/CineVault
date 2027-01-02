@@ -599,6 +599,246 @@ function closeServer(server) {
     t.ok(mirrorBadSvc !== null, 'LibraryService 拒绝非法协议的 updateMirror');
     svc.shutdown();
     svc2.shutdown();
+
+    // =========================================================================
+    t.section('8. 自定义 fetchImpl（Electron net.fetch 系统代理路径）流式下载、状态码与取消');
+    // =========================================================================
+    const mainJsSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
+    t.ok(
+      mainJsSrc.includes('net.fetch') && /new AppUpdater\(\{[\s\S]*?fetchImpl:\s*updaterFetch/.test(mainJsSrc),
+      'electron/main.js 注入基于 net.fetch 的 fetchImpl 到 AppUpdater（保留 globalThis.fetch 兜底）'
+    );
+
+    const payloadChunk1 = Buffer.from('PROXY-STREAM-CHUNK-1-'.repeat(400));
+    const payloadChunk2 = Buffer.from('PROXY-STREAM-CHUNK-2-'.repeat(400));
+    const fullPayload = Buffer.concat([payloadChunk1, payloadChunk2]);
+    const fullHash = sha256Hex(fullPayload);
+    const proxyCalls = [];
+    const progressEvents = [];
+
+    const mockNetFetch = async (url, init = {}) => {
+      proxyCalls.push({ url, method: init.method, redirect: init.redirect, hasSignal: Boolean(init.signal) });
+      if (url.endsWith('/releases/latest')) {
+        const body = JSON.stringify({
+          tag_name: 'v1.4.0',
+          html_url: 'https://github.com/Mollys819/CineVault/releases/tag/v1.4.0',
+          published_at: '2026-12-31T00:00:00Z',
+          body: 'Proxy fetch test release',
+          assets: [
+            {
+              name: 'CineVault-1.4.0-mac-arm64.zip',
+              browser_download_url: 'https://proxy.example/releases/CineVault-1.4.0-mac-arm64.zip',
+              size: fullPayload.length,
+              digest: `sha256:${fullHash}`,
+            },
+          ],
+        });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          async text() { return body; },
+          async json() { return JSON.parse(body); },
+        };
+      }
+      if (url.endsWith('CineVault-1.4.0-mac-arm64.zip')) {
+        const chunks = [payloadChunk1, payloadChunk2];
+        let idx = 0;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(fullPayload.length) }),
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (init.signal && init.signal.aborted) {
+                    throw new Error('net::ERR_ABORTED');
+                  }
+                  if (idx < chunks.length) {
+                    return { done: false, value: new Uint8Array(chunks[idx++]) };
+                  }
+                  return { done: true, value: undefined };
+                },
+                async cancel() {},
+              };
+            },
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 502,
+        headers: new Headers(),
+        async text() { return 'Bad Gateway'; },
+      };
+    };
+
+    const proxyUpdater = new AppUpdater({
+      dataDir: path.join(tmpRoot, 'proxy-updater'),
+      currentVersion: '1.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      updateUrl: 'https://proxy.example/releases/latest',
+      fetchImpl: mockNetFetch,
+      progressIntervalMs: 0,
+      emit: (st) => { if (st.status === 'downloading') progressEvents.push(st.receivedBytes); },
+    });
+
+    const proxyCheck = await proxyUpdater.checkForUpdates();
+    t.eq(proxyCheck.status, 'available', '通过自定义 fetchImpl 检查更新成功');
+    t.eq(proxyCheck.latestVersion, '1.4.0', '通过自定义 fetchImpl 解析到最新版本 1.4.0');
+    const proxyDl = await proxyUpdater.downloadUpdate();
+    t.eq(proxyDl.status, 'downloaded', '通过自定义 fetchImpl 流式下载完成');
+    t.eq(proxyDl.checksumVerified, true, '通过自定义 fetchImpl 下载并通过 SHA-256 校验');
+    t.ok(progressEvents.length >= 2 && progressEvents[progressEvents.length - 1] === fullPayload.length, '流式 getReader() 正确推送进度');
+    t.ok(proxyCalls.length >= 2 && proxyCalls.every((c) => c.method === 'GET' && c.redirect === 'follow' && c.hasSignal), 'fetchImpl 收到完整 method/redirect/signal 参数');
+
+    // Verify HTTP error status handling via custom fetchImpl
+    const errUpdater = new AppUpdater({
+      dataDir: path.join(tmpRoot, 'proxy-updater-err'),
+      currentVersion: '1.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      updateUrl: 'https://proxy.example/error-endpoint',
+      fetchImpl: mockNetFetch,
+    });
+    let errThrown = null;
+    try { await errUpdater.checkForUpdates(); } catch (e) { errThrown = e; }
+    t.ok(errThrown && String(errThrown.message).includes('502'), '自定义 fetchImpl 返回 HTTP 502 时抛出含 502 的错误');
+    t.eq(errUpdater.getState().status, 'error', '自定义 fetchImpl 返回 HTTP 502 后进入 error 状态');
+    t.ok(String(errUpdater.getState().error || '').includes('502'), '错误状态信息包含 HTTP 状态码 502');
+
+    // Verify AbortSignal propagation during active body streaming (simulating Electron net::ERR_ABORTED)
+    let streamSignalAborted = false;
+    let readerCancelled = false;
+    let releaseFirstChunk = null;
+    const firstChunkSent = new Promise((r) => { releaseFirstChunk = r; });
+    const abortMockFetch = async (url, init = {}) => {
+      if (url.endsWith('/releases/latest')) {
+        const body = JSON.stringify({
+          tag_name: 'v1.4.0',
+          assets: [{
+            name: 'CineVault-1.4.0-mac-arm64.zip',
+            browser_download_url: 'https://proxy.example/slow-stream.zip',
+            size: 1024 * 1024,
+          }],
+        });
+        return { ok: true, status: 200, headers: new Headers(), async text() { return body; }, async json() { return JSON.parse(body); } };
+      }
+      if (init.signal) {
+        init.signal.addEventListener('abort', () => { streamSignalAborted = true; }, { once: true });
+      }
+      let reads = 0;
+      let cancelPendingRead = null;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(1024 * 1024) }),
+        body: {
+          getReader() {
+            return {
+              read() {
+                reads += 1;
+                if (reads === 1) {
+                  releaseFirstChunk();
+                  return Promise.resolve({ done: false, value: new Uint8Array(1024) });
+                }
+                return new Promise((resolve, reject) => {
+                  cancelPendingRead = () => reject(new Error('net::ERR_ABORTED'));
+                  if (init.signal && init.signal.aborted) cancelPendingRead();
+                  else if (init.signal) init.signal.addEventListener('abort', cancelPendingRead, { once: true });
+                });
+              },
+              async cancel() {
+                readerCancelled = true;
+                if (cancelPendingRead) cancelPendingRead();
+              },
+            };
+          },
+        },
+      };
+    };
+
+    const abortUpdater = new AppUpdater({
+      dataDir: path.join(tmpRoot, 'proxy-updater-abort'),
+      currentVersion: '1.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      updateUrl: 'https://proxy.example/releases/latest',
+      fetchImpl: abortMockFetch,
+    });
+    await abortUpdater.checkForUpdates();
+    const dlPromise = abortUpdater.downloadUpdate();
+    await firstChunkSent;
+    const cancelRes = await abortUpdater.cancelDownload();
+    await dlPromise.catch(() => {});
+    t.eq(cancelRes.status, 'available', '流式下载中被取消后回退到 available 状态');
+    t.eq(streamSignalAborted, true, '取消下载时 AbortSignal 正确传播到正在流式读取的 fetchImpl');
+    t.eq(readerCancelled, true, '取消下载时立即 cancel 正在等待的 reader');
+
+    // Verify stallTimer abort with AbortError is treated as error (NOT user cancel -> available)
+    const stallAbortMockFetch = async (url, init = {}) => {
+      if (url.endsWith('/releases/latest')) {
+        const body = JSON.stringify({
+          tag_name: 'v1.4.0',
+          assets: [{
+            name: 'CineVault-1.4.0-mac-arm64.zip',
+            browser_download_url: 'https://proxy.example/stalled-stream.zip',
+            size: 1024 * 1024,
+          }],
+        });
+        return { ok: true, status: 200, headers: new Headers(), async text() { return body; }, async json() { return JSON.parse(body); } };
+      }
+      let reads = 0;
+      let rejectRead = null;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(1024 * 1024) }),
+        body: {
+          getReader() {
+            return {
+              read() {
+                reads += 1;
+                if (reads === 1) {
+                  return Promise.resolve({ done: false, value: new Uint8Array(512) });
+                }
+                return new Promise((resolve, reject) => {
+                  rejectRead = () => {
+                    const abortErr = new Error('The operation was aborted');
+                    abortErr.name = 'AbortError';
+                    abortErr.code = 'ABORT_ERR';
+                    reject(abortErr);
+                  };
+                  if (init.signal && init.signal.aborted) rejectRead();
+                  else if (init.signal) init.signal.addEventListener('abort', rejectRead, { once: true });
+                });
+              },
+              async cancel() {
+                if (rejectRead) rejectRead();
+              },
+            };
+          },
+        },
+      };
+    };
+
+    const stallUpdater = new AppUpdater({
+      dataDir: path.join(tmpRoot, 'proxy-updater-stall'),
+      currentVersion: '1.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      updateUrl: 'https://proxy.example/releases/latest',
+      fetchImpl: stallAbortMockFetch,
+      downloadStallTimeoutMs: 60,
+    });
+    await stallUpdater.checkForUpdates();
+    let stallThrown = null;
+    try { await stallUpdater.downloadUpdate(); } catch (e) { stallThrown = e; }
+    t.ok(stallThrown !== null, '流式下载停滞超时触发 AbortError 时抛出错误而非静默吞掉');
+    t.eq(stallUpdater.getState().status, 'error', '停滞超时触发 AbortError 后进入 error 状态（不误判为用户取消 available）');
+    t.ok(String(stallUpdater.getState().error || '').includes('下载超时'), '停滞超时错误状态保留明确的下载超时原因', stallUpdater.getState().error);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
